@@ -123,7 +123,7 @@ service cloud.firestore {
              data.memberStyles is list && data.memberStyles.size() >= 1 && data.memberStyles.size() <= 9 && data.memberStyles[0] is string &&
              (!('activePersonaId' in data) || data.activePersonaId == null || (data.activePersonaId is string && data.activePersonaId.size() <= 128)) &&
              data.selectedModel in ['BOLT_LITE', 'SPARK_RP', 'HYDROGEN', 'HYDROGEN_STORY', 'FLASH_PRO', 'FLASH_NOVEL'] &&
-             data.chatStyle in ['DETAILED', 'CONCISE', 'NOVEL', 'CASUAL'] &&
+             data.chatStyle in ['DETAILED', 'CONCISE', 'NOVEL', 'CASUAL', 'DRAMATIC', 'PLAYFUL'] &&
              (data.temperature is int || data.temperature is float) && data.temperature >= 0.0 && data.temperature <= 1.5 &&
              data.memoryDepth is int && data.memoryDepth >= 4 && data.memoryDepth <= 80 &&
              data.customInstructions is string && data.customInstructions.size() <= 1000 &&

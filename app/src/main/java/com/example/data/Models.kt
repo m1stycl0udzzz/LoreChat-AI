@@ -470,7 +470,7 @@ enum class StudioMode(
 
     companion object {
         fun fromKey(raw: String): StudioMode =
-            entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: DEEP
+            entries.firstOrNull { it.key.equals(raw, ignoreCase = true) } ?: BALANCED
     }
 }
 

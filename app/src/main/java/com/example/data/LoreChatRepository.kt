@@ -560,10 +560,22 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
     ) {
         val col = db.collection("characters").document(characterId).collection("worldbook")
         val existingSnap = col.whereEqualTo("ownerId", ownerId).get().await()
+        val existingIds = existingSnap.documents.mapTo(HashSet()) { it.id }
         val keepIds = entries.mapNotNull { it.id }.toSet()
+        var batch = db.batch()
+        var opCount = 0
+        suspend fun flushIfNeeded(force: Boolean = false) {
+            if (opCount > 0 && (force || opCount >= 400)) {
+                batch.commit().await()
+                batch = db.batch()
+                opCount = 0
+            }
+        }
         existingSnap.documents.forEach { doc ->
             if (doc.id !in keepIds) {
-                doc.reference.delete().await()
+                batch.delete(doc.reference)
+                opCount++
+                flushIfNeeded()
             }
         }
         entries.forEachIndexed { idx, entry ->
@@ -572,9 +584,9 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
             val excKeywords = entry.excludeKeywords.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(10)
             val safeSticky = entry.stickyTurns.coerceIn(0, STICKY_UNTIL_MANUAL).toLong()
             val docRef = if (entry.id.isNullOrBlank()) col.document() else col.document(entry.id)
-            val exists = existingSnap.documents.any { it.id == docRef.id }
-            if (!exists) {
-                docRef.set(
+            if (docRef.id !in existingIds) {
+                batch.set(
+                    docRef,
                     mapOf(
                         "ownerId" to ownerId,
                         "visibility" to visibility,
@@ -591,9 +603,10 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
-                ).await()
+                )
             } else {
-                docRef.update(
+                batch.update(
+                    docRef,
                     mapOf(
                         "visibility" to visibility,
                         "title" to entry.title.trim().take(120),
@@ -608,9 +621,12 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
                         "sortOrder" to idx.toLong(),
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
-                ).await()
+                )
             }
+            opCount++
+            flushIfNeeded()
         }
+        flushIfNeeded(force = true)
     }
 
     suspend fun appendWorldbookEntriesToCharacter(
@@ -1110,8 +1126,6 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             ).filterValues { it != null }
-            msgRef.set(msgPayload).await()
-
             val chatUpdate = mutableMapOf<String, Any>(
                 "lastMessagePreview" to cleanContent.replace("\n", " ").take(280),
                 "lastSpeakerName" to senderName.trim().ifBlank { "Speaker" }.take(80),
@@ -1121,16 +1135,19 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
             if (markActive) {
                 chatUpdate["hasUserMessage"] = true
             }
-            chatRef.update(chatUpdate).await()
 
-            // Increment user profile totalMessages count
-            db.collection("users").document(uid)
-                .update(
-                    mapOf(
-                        "totalMessages" to FieldValue.increment(1L),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
+            // Batch message insert, chat metadata update, and user message counter into one round-trip
+            val batch = db.batch()
+            batch.set(msgRef, msgPayload)
+            batch.update(chatRef, chatUpdate)
+            batch.update(
+                db.collection("users").document(uid),
+                mapOf(
+                    "totalMessages" to FieldValue.increment(1L),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            )
+            batch.commit().await()
 
             Result.success(msgRef.id)
         } catch (e: CancellationException) {
@@ -1300,16 +1317,19 @@ class LoreChatRepository(private val db: FirebaseFirestore) {
             if (triggeredLoreDetails != null) {
                 updates["triggeredLoreDetails"] = triggeredLoreDetails.take(MAX_WORLDBOOK_ENTRIES)
             }
-            msgRef.update(updates).await()
             if (updateChatPreview) {
-                runCatching {
-                    chatRef.update(
-                        mapOf(
-                            "lastMessagePreview" to cleanContent.replace("\n", " ").take(280),
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    ).await()
-                }
+                val batch = db.batch()
+                batch.update(msgRef, updates)
+                batch.update(
+                    chatRef,
+                    mapOf(
+                        "lastMessagePreview" to cleanContent.replace("\n", " ").take(280),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                )
+                batch.commit().await()
+            } else {
+                msgRef.update(updates).await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {

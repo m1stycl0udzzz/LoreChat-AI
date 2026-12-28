@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
-    <string name="firestore_database_id" translatable="false">ai-studio-android-lorechat-79f6b866-3e2b-452f-8b71-9cabb0966b54</string>
-    <string name="recaptcha_site_key" translatable="false">6Led11AuAAAAAETWrotcjGAO_4neQaQqq0pPUzsi</string>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-lorechat-890fc977-c725-4c93-b010-ba86afb19ef0</string>
+    <string name="recaptcha_site_key" translatable="false">6LeUQ1MuAAAAALbhGpDZSVwni83P7UHpISzuQI5K</string>
 </resources>

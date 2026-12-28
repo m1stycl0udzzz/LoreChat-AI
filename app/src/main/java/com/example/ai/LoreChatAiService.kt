@@ -40,6 +40,9 @@ import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
@@ -50,10 +53,13 @@ private const val TAG = "LoreChatAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val QUICK_PRIMARY_TIMEOUT_MS = 18_000L
-private const val QUICK_FALLBACK_TIMEOUT_MS = 30_000L
+private const val QUICK_FALLBACK_TIMEOUT_MS = 28_000L
+private const val STREAM_EMIT_INTERVAL_MS = 35L
 private val EXCESS_NEWLINES_REGEX = Regex("\n{3,}")
 private val USER_PLACEHOLDER_REGEX = Regex("\\{\\{\\s*user\\s*\\}\\}", RegexOption.IGNORE_CASE)
 private val CHAR_PLACEHOLDER_REGEX = Regex("\\{\\{\\s*char\\s*\\}\\}", RegexOption.IGNORE_CASE)
+private val STUDIO_INTENT_EDIT_REGEX = Regex("\"intent\"\\s*:\\s*\"EDIT\"", RegexOption.IGNORE_CASE)
+private val STUDIO_INTENT_ANSWER_REGEX = Regex("\"intent\"\\s*:\\s*\"ANSWER\"", RegexOption.IGNORE_CASE)
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -375,7 +381,7 @@ class LoreChatAiService {
             modelName = "gemini-3.5-flash-lite",
             schema = quickCharacterSchema,
             systemInstructionText = quickSystemPrompt,
-            maxTokens = 3072,
+            maxTokens = 4096,
             preferredThinking = "MINIMAL",
         )
     }
@@ -484,7 +490,7 @@ class LoreChatAiService {
             modelName = "gemini-4-hydrogen",
             schema = replySuggestionsSchema,
             systemInstructionText = "Write exactly 3 distinct, natural in-character reply suggestions the user could send next in this roleplay. Vary the tone (e.g. curious, bold/playful, story-advancing). Use single *asterisks* for brief actions and \"quotes\" for spoken lines. Keep each suggestion 1-2 sentences.",
-            maxTokens = 1024,
+            maxTokens = 2048,
         )
     }
 
@@ -493,7 +499,7 @@ class LoreChatAiService {
             modelName = "gemini-3.5-flash-lite",
             schema = directorSchema,
             systemInstructionText = "You are a group-chat story director. Pick which active character id naturally reacts or speaks next based on who was addressed, tension, relationships, and pacing. Avoid picking the last speaker unless they were directly addressed.",
-            maxTokens = 256,
+            maxTokens = 512,
         )
     }
 
@@ -502,7 +508,7 @@ class LoreChatAiService {
             modelName = "gemini-4-hydrogen",
             schema = directorSchema,
             systemInstructionText = "You are a group-chat story director. Pick which active character id naturally reacts or speaks next based on who was addressed, tension, relationships, and pacing.",
-            maxTokens = 512,
+            maxTokens = 1024,
         )
     }
 
@@ -860,7 +866,7 @@ class LoreChatAiService {
             modelName = modelOption.geminiModel,
             systemInstructionText = systemPrompt,
             temperatureValue = temperature.toFloat(),
-            maxTokens = 2048,
+            maxTokens = 4096,
             preferredThinking = modelOption.thinkingLevelName,
         )
         // Always provide a real fallback model so transient errors/timeouts on ANY selected model auto-recover seamlessly
@@ -874,7 +880,7 @@ class LoreChatAiService {
             modelName = fallbackModelName,
             systemInstructionText = systemPrompt,
             temperatureValue = temperature.toFloat(),
-            maxTokens = 2048,
+            maxTokens = 4096,
             preferredThinking = fallbackThinking,
         )
 
@@ -886,13 +892,18 @@ class LoreChatAiService {
         ) { model ->
             val chat = model.startChat(history = promptHistory)
             val buffer = StringBuilder()
+            var lastEmitMs = 0L
             chat.sendMessageStream(lastPrompt).collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     buffer.append(delta)
-                    val cleaned = sanitizeRoleplayOutput(buffer.toString(), speakerPrefixRegex)
-                    if (cleaned.isNotEmpty()) {
-                        onDelta(cleaned)
+                    val now = System.currentTimeMillis()
+                    if (lastEmitMs == 0L || now - lastEmitMs >= STREAM_EMIT_INTERVAL_MS) {
+                        val cleaned = sanitizeRoleplayOutput(buffer.toString(), speakerPrefixRegex)
+                        if (cleaned.isNotEmpty()) {
+                            lastEmitMs = now
+                            onDelta(cleaned)
+                        }
                     }
                 }
             }
@@ -900,6 +911,7 @@ class LoreChatAiService {
                 if (result.isBlank()) {
                     throw IllegalStateException("The model returned an empty reply.")
                 }
+                onDelta(result)
             }
         }
     }
@@ -1258,13 +1270,13 @@ class LoreChatAiService {
         val primary = buildTextModel(
             modelName = if (preferSmart) "gemini-4-hydrogen" else "gemini-3.5-flash-lite",
             temperatureValue = if (fieldName == "Name") 0.85f else 0.75f,
-            maxTokens = if (fieldName == "Name") 512 else 4096,
+            maxTokens = if (fieldName == "Name") 1024 else 4096,
             preferredThinking = if (preferSmart) "LOW" else "MINIMAL",
         )
         val fallback = buildTextModel(
             modelName = if (preferSmart) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
             temperatureValue = if (fieldName == "Name") 0.85f else 0.75f,
-            maxTokens = if (fieldName == "Name") 512 else 4096,
+            maxTokens = if (fieldName == "Name") 1024 else 4096,
             preferredThinking = if (preferSmart) "MINIMAL" else "LOW",
         )
         val genderLine = GenderOption.fromKey(draft.gender)?.label?.let { "Gender: $it\n" } ?: ""
@@ -1394,7 +1406,7 @@ class LoreChatAiService {
         userPrompt: String,
         currentDraft: CharacterDraft,
         studioHistory: List<StudioTurn>,
-        studioMode: StudioMode = StudioMode.DEEP,
+        studioMode: StudioMode = StudioMode.BALANCED,
         onStage: (StudioStage) -> Unit = {},
     ): StudioReplyResult {
         onStage(StudioStage.REVIEWING_DRAFT)
@@ -1447,14 +1459,14 @@ class LoreChatAiService {
         }
         val chosenFallback = if (studioMode == StudioMode.FAST) balancedStudioModel else fallbackStudioModel
         val primaryTimeout = when (studioMode) {
-            StudioMode.FAST -> 20_000L
-            StudioMode.BALANCED -> 25_000L
-            StudioMode.DEEP -> 28_000L
+            StudioMode.FAST -> 16_000L
+            StudioMode.BALANCED -> 22_000L
+            StudioMode.DEEP -> 26_000L
         }
         val fallbackTimeout = when (studioMode) {
-            StudioMode.FAST -> 30_000L
-            StudioMode.BALANCED -> 35_000L
-            StudioMode.DEEP -> 32_000L
+            StudioMode.FAST -> 24_000L
+            StudioMode.BALANCED -> 28_000L
+            StudioMode.DEEP -> 30_000L
         }
 
         val json = try {
@@ -1474,12 +1486,12 @@ class LoreChatAiService {
                         val snapshot = buf.toString()
                         val nextStage = when {
                             snapshot.contains("\"worldbookEntries\"") -> StudioStage.WRITING_WORLDBOOK
-                            Regex("\"intent\"\\s*:\\s*\"EDIT\"", RegexOption.IGNORE_CASE).containsMatchIn(snapshot) ||
+                            STUDIO_INTENT_EDIT_REGEX.containsMatchIn(snapshot) ||
                                 snapshot.contains("\"description\"") ||
                                 snapshot.contains("\"intro\"") ||
                                 snapshot.contains("\"welcomeMessage\"") ||
                                 snapshot.contains("\"exampleDialogue\"") -> StudioStage.CRAFTING_CHANGES
-                            Regex("\"intent\"\\s*:\\s*\"ANSWER\"", RegexOption.IGNORE_CASE).containsMatchIn(snapshot) ->
+                            STUDIO_INTENT_ANSWER_REGEX.containsMatchIn(snapshot) ->
                                 StudioStage.WRITING_ANSWER
                             snapshot.length > 16 -> StudioStage.DEVELOPING_IDEA
                             else -> null
@@ -1499,7 +1511,7 @@ class LoreChatAiService {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Structured Studio models failed; trying plain JSON fallback", e)
             onStage(StudioStage.DEVELOPING_IDEA)
-            withTimeout(25_000L) {
+            withTimeout(18_000L) {
                 val buf = StringBuilder()
                 plainStudioFallbackModel.generateContentStream(contextSummary).collect { chunk ->
                     buf.append(chunk.text.orEmpty())
@@ -1569,8 +1581,8 @@ class LoreChatAiService {
                     primary = if (studioMode == StudioMode.FAST) fastStudioModel else balancedStudioModel,
                     fallback = fallbackStudioModel,
                     allowFallback = true,
-                    primaryTimeoutMs = 22_000L,
-                    fallbackTimeoutMs = 28_000L,
+                    primaryTimeoutMs = 16_000L,
+                    fallbackTimeoutMs = 22_000L,
                 ) { model ->
                     val buf = StringBuilder()
                     model.generateContentStream(retryPrompt).collect { chunk ->
@@ -1623,22 +1635,57 @@ class LoreChatAiService {
                 beforeSnapshot = currentDraft,
             )
             var repairedAny = false
-            for (target in fallbackTargets.take(4)) {
-                if (target == StudioTargetField.WORLDBOOK) {
-                    val generatedEntry = try {
-                        onStage(StudioStage.WRITING_WORLDBOOK)
-                        askStudioForWorldbookEntry(
-                            draft = currentDraft,
-                            hint = userPrompt,
-                            studioHistory = studioHistory,
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Worldbook fallback failed", e)
-                        null
+            // Run independent field/worldbook repairs concurrently so multi-field recovery stays snappy.
+            val repairs = coroutineScope {
+                fallbackTargets.take(4).map { target ->
+                    async {
+                        if (target == StudioTargetField.WORLDBOOK) {
+                            val generatedEntry = try {
+                                onStage(StudioStage.WRITING_WORLDBOOK)
+                                askStudioForWorldbookEntry(
+                                    draft = currentDraft,
+                                    hint = userPrompt,
+                                    studioHistory = studioHistory,
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Worldbook fallback failed", e)
+                                null
+                            }
+                            target to generatedEntry
+                        } else {
+                            val fieldTitle = when (target) {
+                                StudioTargetField.NAME -> "Name"
+                                StudioTargetField.INTRO -> "Intro"
+                                StudioTargetField.DESCRIPTION -> "Description"
+                                StudioTargetField.WELCOME_MESSAGE -> "Welcome message"
+                                StudioTargetField.EXAMPLE_DIALOGUE -> "Example dialogue"
+                                StudioTargetField.TAGS -> "Tags"
+                                else -> return@async target to null
+                            }
+                            val generated = try {
+                                askStudioForField(
+                                    fieldName = fieldTitle,
+                                    draft = currentDraft,
+                                    extraPrompt = userPrompt,
+                                    studioHistory = studioHistory,
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Field-level fallback failed for $fieldTitle", e)
+                                null
+                            }?.let(::normalizeMultiline).orEmpty()
+                            target to generated
+                        }
                     }
-                    if (generatedEntry != null && generatedEntry.content.isNotBlank()) {
+                }.awaitAll()
+            }
+            for ((target, payload) in repairs) {
+                if (target == StudioTargetField.WORLDBOOK) {
+                    val generatedEntry = payload as? WorldbookDraft ?: continue
+                    if (generatedEntry.content.isNotBlank()) {
                         repairedAny = true
                         workingProposal = workingProposal.copy(
                             worldbookEntries = workingProposal.worldbookEntries + generatedEntry,
@@ -1647,28 +1694,7 @@ class LoreChatAiService {
                     }
                     continue
                 }
-                val fieldTitle = when (target) {
-                    StudioTargetField.NAME -> "Name"
-                    StudioTargetField.INTRO -> "Intro"
-                    StudioTargetField.DESCRIPTION -> "Description"
-                    StudioTargetField.WELCOME_MESSAGE -> "Welcome message"
-                    StudioTargetField.EXAMPLE_DIALOGUE -> "Example dialogue"
-                    StudioTargetField.TAGS -> "Tags"
-                    else -> continue
-                }
-                val generated = try {
-                    askStudioForField(
-                        fieldName = fieldTitle,
-                        draft = currentDraft,
-                        extraPrompt = userPrompt,
-                        studioHistory = studioHistory,
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Field-level fallback failed for $fieldTitle", e)
-                    null
-                }?.let(::normalizeMultiline).orEmpty()
+                val generated = payload as? String ?: continue
                 if (generated.isBlank()) continue
                 workingProposal = when (target) {
                     StudioTargetField.NAME -> {

@@ -607,3 +607,42 @@ test("Worldbook 50-entry cap, stickyTurns 12, persistent active IDs, and 15+ tri
   );
 });
 
+test("Chat styles allow DRAMATIC and PLAYFUL and reject invalid values", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const ts = nowMinus(4000);
+  const chatRef = alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_styles");
+
+  await assertSucceeds(
+    chatRef.set({
+      title: "Style Test",
+      chatType: "SOLO",
+      memberIds: ["char_1"],
+      memberNames: ["Vex"],
+      memberStyles: ["PLUM"],
+      selectedModel: "BOLT_LITE",
+      chatStyle: "DRAMATIC",
+      temperature: 0.85,
+      memoryDepth: 32,
+      customInstructions: "",
+      lastMessagePreview: "Ready",
+      lastSpeakerName: "Vex",
+      messageCount: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    chatRef.update({
+      chatStyle: "PLAYFUL",
+      updatedAt: nowMinus(1000),
+    })
+  );
+
+  await assertFails(
+    chatRef.update({
+      chatStyle: "UNSUPPORTED_STYLE",
+      updatedAt: nowMinus(500),
+    })
+  );
+});

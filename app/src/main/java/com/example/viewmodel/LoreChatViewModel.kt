@@ -297,7 +297,7 @@ class LoreChatViewModel(
     private val _studioProgress = MutableStateFlow<StudioProgressState?>(null)
     val studioProgress: StateFlow<StudioProgressState?> = _studioProgress.asStateFlow()
 
-    private val _studioMode = MutableStateFlow(StudioMode.DEEP)
+    private val _studioMode = MutableStateFlow(StudioMode.BALANCED)
     val studioMode: StateFlow<StudioMode> = _studioMode.asStateFlow()
 
     fun setStudioMode(mode: StudioMode) {
@@ -743,6 +743,7 @@ class LoreChatViewModel(
     }
 
     fun generateFromQuickMode() {
+        if (_isQuickGenerating.value) return
         val def = _quickDefinition.value.trim()
         if (def.isEmpty()) {
             emitToast("Describe the character you want AI to craft.")
@@ -779,6 +780,7 @@ class LoreChatViewModel(
     }
 
     fun askStudioForField(fieldKey: String, extraPrompt: String = "") {
+        if (_studioFieldLoading.value != null) return
         viewModelScope.launch {
             _studioFieldLoading.value = fieldKey
             try {
@@ -878,6 +880,7 @@ class LoreChatViewModel(
     }
 
     fun askStudioForWorldbookEntry(hint: String = "", onGenerated: (WorldbookDraft) -> Unit) {
+        if (_studioFieldLoading.value != null) return
         viewModelScope.launch {
             _studioFieldLoading.value = "Worldbook"
             try {
@@ -1437,6 +1440,9 @@ class LoreChatViewModel(
                 )
                 _replySuggestions.value = list
                 if (list.isEmpty()) emitToast("Couldn't draft suggestions right now.")
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Reply suggestions timed out", e)
+                emitToast("Suggestions timed out. Try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1554,19 +1560,22 @@ class LoreChatViewModel(
     fun updateChatModel(chatId: String, model: ChatModelOption) {
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, selectedModel = model)
+                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update model.") }
         }
     }
 
     fun updateChatStyle(chatId: String, style: ChatStyleOption) {
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, chatStyle = style)
+                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update chat style.") }
         }
     }
 
     fun updateChatType(chatId: String, chatType: String) {
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, chatType = chatType)
-            emitToast("Chat type updated to ${ChatTypeOption.fromKey(chatType).label}!")
+                .onSuccess { emitToast("Chat type updated to ${ChatTypeOption.fromKey(chatType).label}!") }
+                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update chat type.") }
         }
     }
 
@@ -1958,6 +1967,9 @@ class LoreChatViewModel(
                     )
                 }
                 _streamingState.value = StreamingState.Idle
+            } catch (e: TimeoutCancellationException) {
+                _streamingState.value = StreamingState.Idle
+                emitToast("Reply timed out. Please try again.")
             } catch (e: CancellationException) {
                 _streamingState.value = StreamingState.Idle
                 throw e
@@ -2288,6 +2300,8 @@ class LoreChatViewModel(
                         lastSummarizedCount = messages.size.toLong(),
                     ).onSuccess { emitToast("Story summary updated!") }
                 }
+            } catch (e: TimeoutCancellationException) {
+                emitToast("Summary timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2580,6 +2594,8 @@ class LoreChatViewModel(
                         ),
                     )
                 }
+            } catch (e: TimeoutCancellationException) {
+                emitToast("Lore extraction timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

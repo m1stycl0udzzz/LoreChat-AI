@@ -1,7 +1,7 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-lorechat-79f6b866-3e2b-452f-8b71-9cabb0966b54",
+      "database": "ai-studio-android-lorechat-890fc977-c725-4c93-b010-ba86afb19ef0",
       "rules": "firestore.rules"
     }
   ],
