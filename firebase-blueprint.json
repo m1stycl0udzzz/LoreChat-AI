@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile stats and appearance preferences (no PII).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "displayName": { "type": "string", "description": "Display name shown in Profile." },
+        "photoUrl": { "type": "string", "description": "Optional Google account avatar URL." },
+        "accentColorHex": { "type": "string", "description": "Selected theme accent color hex." },
+        "darkTheme": { "type": "boolean", "description": "Whether dark theme is active." },
+        "totalMessages": { "type": "integer", "description": "Total sent/received story messages." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "displayName", "accentColorHex", "darkTheme", "totalMessages", "createdAt", "updatedAt"]
+    },
+    "Character": {
+      "title": "Character",
+      "description": "AI roleplay character card.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "creatorName": { "type": "string", "description": "Creator display name." },
+        "name": { "type": "string", "description": "Character name." },
+        "intro": { "type": "string", "description": "Scene and setting intro." },
+        "description": { "type": "string", "description": "Appearance, personality, and motivations." },
+        "exampleDialogue": { "type": "string", "description": "Example action and speech formatting." },
+        "welcomeMessage": { "type": "string", "description": "Opening message action and dialogue." },
+        "tags": { "type": "string", "description": "Up to 5 genre tags (stored as Firestore list of strings)." },
+        "visibility": { "type": "string", "enum": ["PRIVATE", "PUBLIC"] },
+        "disallowGroupChat": { "type": "boolean", "description": "Prevent others from adding to group chats." },
+        "portraitStyle": { "type": "string", "enum": ["EMBER", "TEAL", "GOLD", "PLUM", "ROSE", "INDIGO", "CUSTOM"] },
+        "portraitData": { "type": "string", "description": "Optional compressed JPEG base64 data URI." },
+        "worldbookCount": { "type": "integer", "description": "Cached count of worldbook entries (0..50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "ownerId", "creatorName", "name", "intro", "description",
+        "exampleDialogue", "welcomeMessage", "tags", "visibility",
+        "disallowGroupChat", "portraitStyle", "worldbookCount", "createdAt", "updatedAt"
+      ]
+    },
+    "WorldbookEntry": {
+      "title": "WorldbookEntry",
+      "description": "Character lorebook entry triggered by keywords or every turn.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Denormalized creator UID." },
+        "visibility": { "type": "string", "enum": ["PRIVATE", "PUBLIC"] },
+        "title": { "type": "string", "description": "Lore entry title (1..120)." },
+        "content": { "type": "string", "description": "Lore content injected into context (1..8000)." },
+        "enabled": { "type": "boolean", "description": "Whether entry is active." },
+        "everyTurn": { "type": "boolean", "description": "Inject on every turn regardless of keywords." },
+        "keywords": { "type": "string", "description": "Up to 100 trigger keywords (Firestore list of strings)." },
+        "stickyTurns": { "type": "integer", "description": "0=off, 1..10=turns, 11=until next keyword, 12=forever until manually disabled." },
+        "sortOrder": { "type": "integer", "description": "Manual ordering index." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["ownerId", "visibility", "title", "content", "enabled", "everyTurn", "keywords", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Favorite": {
+      "title": "Favorite",
+      "description": "User's bookmarked/favorited character reference.",
+      "type": "object",
+      "properties": {
+        "characterId": { "type": "string", "description": "ID of favorited character." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["characterId", "createdAt"]
+    },
+    "Persona": {
+      "title": "Persona",
+      "description": "User roleplay persona.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Persona name (1..80)." },
+        "description": { "type": "string", "description": "Persona backstory and appearance (0..2000)." },
+        "portraitStyle": { "type": "string", "enum": ["EMBER", "TEAL", "GOLD", "PLUM", "ROSE", "INDIGO", "CUSTOM"] },
+        "portraitData": { "type": "string", "description": "Optional compressed JPEG base64 data URI." },
+        "defaultSelected": { "type": "boolean", "description": "Default persona for new chats." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["name", "description", "portraitStyle", "defaultSelected", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "Solo or group AI roleplay chat thread.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Chat title." },
+        "chatType": { "type": "string", "enum": ["SOLO", "GROUP"] },
+        "memberIds": { "type": "string", "description": "1..6 character IDs (Firestore list)." },
+        "memberNames": { "type": "string", "description": "1..6 character display names (Firestore list)." },
+        "memberStyles": { "type": "string", "description": "1..6 portrait style codes (Firestore list)." },
+        "activePersonaId": { "type": "string", "description": "Optional persona ID." },
+        "selectedModel": { "type": "string", "enum": ["BOLT_LITE", "HYDROGEN", "FLASH_PRO"] },
+        "chatStyle": { "type": "string", "enum": ["DETAILED", "CONCISE", "NOVEL", "CASUAL"] },
+        "temperature": { "type": "number", "description": "Sampling creativity 0.0..1.5." },
+        "memoryDepth": { "type": "integer", "description": "Recent messages included in context (4..40)." },
+        "customInstructions": { "type": "string", "description": "Additional story rules or tone instructions." },
+        "lastMessagePreview": { "type": "string", "description": "Snippet of most recent message." },
+        "lastSpeakerName": { "type": "string", "description": "Name of last speaker." },
+        "messageCount": { "type": "integer", "description": "Total messages in thread." },
+        "activePersistentWorldbookEntryIds": { "type": "string", "description": "IDs of persistent until-disabled lore entries currently latched active (Firestore list, up to 50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "title", "chatType", "memberIds", "memberNames", "memberStyles",
+        "selectedModel", "chatStyle", "temperature", "memoryDepth",
+        "customInstructions", "lastMessagePreview", "lastSpeakerName",
+        "messageCount", "createdAt", "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual turn inside a chat session.",
+      "type": "object",
+      "properties": {
+        "senderType": { "type": "string", "enum": ["USER", "BOT", "SYSTEM"] },
+        "senderId": { "type": "string", "description": "Sender character, persona, or user ID." },
+        "senderName": { "type": "string", "description": "Displayed speaker name." },
+        "senderStyle": { "type": "string", "description": "Avatar gradient style key." },
+        "content": { "type": "string", "description": "Message body." },
+        "modelUsed": { "type": "string", "description": "Model label used for bot replies." },
+        "triggeredLore": { "type": "string", "description": "Names of worldbook entries triggered on this turn (list, up to 50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["senderType", "senderId", "senderName", "senderStyle", "content", "modelUsed", "triggeredLore", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Private profile stats and appearance preferences."
+    },
+    "/characters/{characterId}": {
+      "schema": { "$ref": "Character" },
+      "description": "User-created characters and public community catalog."
+    },
+    "/characters/{characterId}/worldbook/{entryId}": {
+      "schema": { "$ref": "WorldbookEntry" },
+      "description": "Character-specific worldbook lore entries."
+    },
+    "/users/{userId}/favorites/{characterId}": {
+      "schema": { "$ref": "Favorite" },
+      "description": "User's favorited characters."
+    },
+    "/users/{userId}/personas/{personaId}": {
+      "schema": { "$ref": "Persona" },
+      "description": "User's roleplay personas."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": { "$ref": "ChatSession" },
+      "description": "User's 1-on-1 and group chat threads."
+    },
+    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Messages belonging to a chat thread."
+    }
+  }
+}

@@ -1,0 +1,452 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPortraitStyle(style) {
+      return style in ['EMBER', 'TEAL', 'GOLD', 'PLUM', 'ROSE', 'INDIGO', 'CUSTOM'];
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidUserProfile(data, userId) {
+      return data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('bio' in data) || (data.bio is string && data.bio.size() <= 300)) &&
+             (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('avatarData' in data) || data.avatarData == null || (data.avatarData is string && data.avatarData.size() <= 120000)) &&
+             data.accentColorHex is string && data.accentColorHex.size() >= 7 && data.accentColorHex.size() <= 9 &&
+             data.darkTheme is bool &&
+             data.totalMessages is int && data.totalMessages >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCharacter(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 80 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             (!('gender' in data) || (data.gender is string && data.gender in ['', 'MALE', 'FEMALE', 'OTHER'])) &&
+             data.intro is string && data.intro.size() <= 2500 &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 6000 &&
+             data.exampleDialogue is string && data.exampleDialogue.size() <= 3500 &&
+             data.welcomeMessage is string && data.welcomeMessage.size() <= 3000 &&
+             isValidStringList(data.tags, 5) &&
+             data.visibility in ['PRIVATE', 'PUBLIC'] &&
+             data.disallowGroupChat is bool &&
+             isValidPortraitStyle(data.portraitStyle) &&
+             (!('portraitData' in data) || data.portraitData == null || (data.portraitData is string && data.portraitData.size() <= 450000)) &&
+             (!('avatarData' in data) || data.avatarData == null || (data.avatarData is string && data.avatarData.size() <= 120000)) &&
+             data.worldbookCount is int && data.worldbookCount >= 0 && data.worldbookCount <= 50 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorldbookEntry(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.visibility in ['PRIVATE', 'PUBLIC'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
+             data.enabled is bool &&
+             data.everyTurn is bool &&
+             isValidStringList(data.keywords, 100) &&
+             (!('requireKeywords' in data) || isValidStringList(data.requireKeywords, 10)) &&
+             (!('excludeKeywords' in data) || isValidStringList(data.excludeKeywords, 10)) &&
+             (!('wholeWord' in data) || data.wholeWord is bool) &&
+             (!('stickyTurns' in data) || (data.stickyTurns is int && data.stickyTurns >= 0 && data.stickyTurns <= 12)) &&
+             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFolder(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 50 &&
+             data.colorHex is string && data.colorHex.size() >= 7 && data.colorHex.size() <= 9 &&
+             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 50 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFavorite(data, characterId) {
+      return data.characterId == characterId &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidPersona(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             (!('gender' in data) || (data.gender is string && data.gender in ['', 'MALE', 'FEMALE', 'OTHER'])) &&
+             data.description is string && data.description.size() <= 4000 &&
+             isValidPortraitStyle(data.portraitStyle) &&
+             (!('portraitData' in data) || data.portraitData == null || (data.portraitData is string && data.portraitData.size() <= 450000)) &&
+             (!('avatarData' in data) || data.avatarData == null || (data.avatarData is string && data.avatarData.size() <= 120000)) &&
+             data.defaultSelected is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatSession(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.chatType in ['SOLO', 'GROUP'] &&
+             data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 9 && data.memberIds[0] is string &&
+             data.memberNames is list && data.memberNames.size() >= 1 && data.memberNames.size() <= 9 && data.memberNames[0] is string &&
+             data.memberStyles is list && data.memberStyles.size() >= 1 && data.memberStyles.size() <= 9 && data.memberStyles[0] is string &&
+             (!('activePersonaId' in data) || data.activePersonaId == null || (data.activePersonaId is string && data.activePersonaId.size() <= 128)) &&
+             data.selectedModel in ['BOLT_LITE', 'SPARK_RP', 'HYDROGEN', 'HYDROGEN_STORY', 'FLASH_PRO', 'FLASH_NOVEL'] &&
+             data.chatStyle in ['DETAILED', 'CONCISE', 'NOVEL', 'CASUAL'] &&
+             (data.temperature is int || data.temperature is float) && data.temperature >= 0.0 && data.temperature <= 1.5 &&
+             data.memoryDepth is int && data.memoryDepth >= 4 && data.memoryDepth <= 80 &&
+             data.customInstructions is string && data.customInstructions.size() <= 1000 &&
+             data.lastMessagePreview is string && data.lastMessagePreview.size() <= 300 &&
+             data.lastSpeakerName is string && data.lastSpeakerName.size() <= 80 &&
+             data.messageCount is int && data.messageCount >= 0 &&
+             (!('hasUserMessage' in data) || data.hasUserMessage is bool) &&
+             (!('pinned' in data) || data.pinned is bool) &&
+             (!('archived' in data) || data.archived is bool) &&
+             (!('mutedMemberIds' in data) || isValidStringList(data.mutedMemberIds, 9)) &&
+             (!('userMuted' in data) || data.userMuted is bool) &&
+             (!('sceneLocation' in data) || (data.sceneLocation is string && data.sceneLocation.size() <= 120)) &&
+             (!('sceneTime' in data) || (data.sceneTime is string && data.sceneTime.size() <= 80)) &&
+             (!('sceneMood' in data) || (data.sceneMood is string && data.sceneMood.size() <= 80)) &&
+             (!('pinnedMemories' in data) || isValidStringList(data.pinnedMemories, 20)) &&
+             (!('autoSummary' in data) || (data.autoSummary is string && data.autoSummary.size() <= 5000)) &&
+             (!('lastSummarizedCount' in data) || (data.lastSummarizedCount is int && data.lastSummarizedCount >= 0)) &&
+             (!('directorMode' in data) || data.directorMode in ['SMART', 'ROUND_ROBIN']) &&
+             (!('relationships' in data) || isValidStringList(data.relationships, 20)) &&
+             (!('disabledWorldbookEntryIds' in data) || isValidStringList(data.disabledWorldbookEntryIds, 100)) &&
+             (!('activePersistentWorldbookEntryIds' in data) || isValidStringList(data.activePersistentWorldbookEntryIds, 50)) &&
+             (!('folderId' in data) || data.folderId == null || (data.folderId is string && data.folderId.size() <= 128)) &&
+             (!('parentChatId' in data) || data.parentChatId == null || (data.parentChatId is string && data.parentChatId.size() <= 128)) &&
+             (!('forkedFromChatId' in data) || data.forkedFromChatId == null || (data.forkedFromChatId is string && data.forkedFromChatId.size() <= 128)) &&
+             (!('forkedFromMessageId' in data) || data.forkedFromMessageId == null || (data.forkedFromMessageId is string && data.forkedFromMessageId.size() <= 128)) &&
+             (!('branchLabel' in data) || (data.branchLabel is string && data.branchLabel.size() <= 80)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessage(data) {
+      return data.senderType in ['USER', 'BOT', 'SYSTEM'] &&
+             data.senderId is string && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.senderStyle is string && data.senderStyle.size() <= 20 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 12000 &&
+             data.modelUsed is string && data.modelUsed.size() <= 60 &&
+             isValidStringList(data.triggeredLore, 50) &&
+             (!('triggeredLoreDetails' in data) || isValidStringList(data.triggeredLoreDetails, 50)) &&
+             (!('variants' in data) || isValidStringList(data.variants, 5)) &&
+             (!('activeVariantIdx' in data) || (data.activeVariantIdx is int && data.activeVariantIdx >= 0 && data.activeVariantIdx <= 4)) &&
+             (!('isOoc' in data) || data.isOoc is bool) &&
+             (!('isTwist' in data) || data.isTwist is bool) &&
+             (!('whisperTargetId' in data) || data.whisperTargetId == null || (data.whisperTargetId is string && data.whisperTargetId.size() <= 128)) &&
+             (!('whisperTargetName' in data) || data.whisperTargetName == null || (data.whisperTargetName is string && data.whisperTargetName.size() <= 80)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudioSession(data) {
+      return data.key is string && data.key.size() >= 1 && data.key.size() <= 128 &&
+             (!('botId' in data) || data.botId == null || (data.botId is string && data.botId.size() <= 128)) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             (!('customTitle' in data) || data.customTitle is bool) &&
+             data.draftJson is string && data.draftJson.size() <= 200000 &&
+             data.turnsJson is string && data.turnsJson.size() <= 500000 &&
+             data.updatedAtMs is int && data.updatedAtMs >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- USER PROFILE ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'accentColorHex', 'darkTheme', 'totalMessages', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'bio', 'photoUrl', 'avatarData', 'accentColorHex', 'darkTheme', 'totalMessages', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'bio', 'photoUrl', 'avatarData', 'accentColorHex', 'darkTheme', 'totalMessages', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // --- FAVORITES ---
+      match /favorites/{characterId} {
+        allow get: if isValidId(userId) && isValidId(characterId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(characterId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['characterId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['characterId', 'createdAt']) &&
+                         isValidFavorite(incoming(), characterId);
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(characterId) && isOwner(userId);
+      }
+
+      // --- FOLDERS ---
+      match /folders/{folderId} {
+        allow get: if isValidId(userId) && isValidId(folderId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(folderId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['name', 'colorHex', 'sortOrder', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['name', 'colorHex', 'sortOrder', 'createdAt', 'updatedAt']) &&
+                         isValidFolder(incoming());
+
+        allow update: if isValidId(userId) &&
+                         isValidId(folderId) &&
+                         isOwner(userId) &&
+                         isValidFolder(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'colorHex', 'sortOrder', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(folderId) && isOwner(userId);
+      }
+
+      // --- PERSONAS ---
+      match /personas/{personaId} {
+        allow get: if isValidId(userId) && isValidId(personaId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(personaId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['name', 'description', 'portraitStyle', 'defaultSelected', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['name', 'gender', 'description', 'portraitStyle', 'portraitData', 'avatarData', 'defaultSelected', 'createdAt', 'updatedAt']) &&
+                         isValidPersona(incoming());
+
+        allow update: if isValidId(userId) &&
+                         isValidId(personaId) &&
+                         isOwner(userId) &&
+                         isValidPersona(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'gender', 'description', 'portraitStyle', 'portraitData', 'avatarData', 'defaultSelected', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(personaId) && isOwner(userId);
+      }
+
+      // --- CHATS (SOLO & GROUP) ---
+      match /chats/{chatId} {
+        allow get: if isValidId(userId) && isValidId(chatId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(chatId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'title', 'chatType', 'memberIds', 'memberNames', 'memberStyles',
+                           'selectedModel', 'chatStyle', 'temperature', 'memoryDepth',
+                           'customInstructions', 'lastMessagePreview', 'lastSpeakerName',
+                           'messageCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'title', 'chatType', 'memberIds', 'memberNames', 'memberStyles',
+                           'activePersonaId', 'selectedModel', 'chatStyle', 'temperature', 'memoryDepth',
+                           'customInstructions', 'lastMessagePreview', 'lastSpeakerName',
+                           'messageCount', 'hasUserMessage', 'pinned', 'archived', 'mutedMemberIds', 'userMuted',
+                           'sceneLocation', 'sceneTime', 'sceneMood', 'pinnedMemories', 'autoSummary',
+                           'lastSummarizedCount', 'directorMode', 'relationships', 'disabledWorldbookEntryIds', 'activePersistentWorldbookEntryIds',
+                           'folderId', 'parentChatId', 'forkedFromChatId', 'forkedFromMessageId', 'branchLabel',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidChatSession(incoming());
+
+        allow update: if isValidId(userId) &&
+                         isValidId(chatId) &&
+                         isOwner(userId) &&
+                         isValidChatSession(incoming()) &&
+                         incoming().chatType == existing().chatType &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'memberIds', 'memberNames', 'memberStyles',
+                           'activePersonaId', 'selectedModel', 'chatStyle', 'temperature', 'memoryDepth',
+                           'customInstructions', 'lastMessagePreview', 'lastSpeakerName',
+                           'messageCount', 'hasUserMessage', 'pinned', 'archived', 'mutedMemberIds', 'userMuted',
+                           'sceneLocation', 'sceneTime', 'sceneMood', 'pinnedMemories', 'autoSummary',
+                           'lastSummarizedCount', 'directorMode', 'relationships', 'disabledWorldbookEntryIds', 'activePersistentWorldbookEntryIds',
+                           'folderId', 'branchLabel', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(userId) && isValidId(chatId) && isOwner(userId);
+
+        // --- CHAT MESSAGES ---
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(chatId) && isValidId(messageId) && isOwner(userId);
+          allow list: if isOwner(userId);
+
+          allow create: if isValidId(userId) &&
+                           isValidId(chatId) &&
+                           isValidId(messageId) &&
+                           isOwner(userId) &&
+                           incoming().keys().hasAll(['senderType', 'senderId', 'senderName', 'senderStyle', 'content', 'modelUsed', 'triggeredLore', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly([
+                             'senderType', 'senderId', 'senderName', 'senderStyle', 'content',
+                             'modelUsed', 'triggeredLore', 'triggeredLoreDetails', 'variants', 'activeVariantIdx',
+                             'isOoc', 'isTwist', 'whisperTargetId', 'whisperTargetName',
+                             'createdAt', 'updatedAt'
+                           ]) &&
+                           isValidChatMessage(incoming());
+
+          allow update: if isValidId(userId) &&
+                           isValidId(chatId) &&
+                           isValidId(messageId) &&
+                           isOwner(userId) &&
+                           isValidChatMessage(incoming()) &&
+                           incoming().senderType == existing().senderType &&
+                           incoming().senderId == existing().senderId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'content', 'modelUsed', 'triggeredLore', 'triggeredLoreDetails', 'variants', 'activeVariantIdx', 'updatedAt'
+                           ]);
+
+          allow delete: if isValidId(userId) && isValidId(chatId) && isValidId(messageId) && isOwner(userId);
+        }
+      }
+
+      // --- AI STUDIO SESSIONS (AUTO-SAVED) ---
+      match /studioSessions/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+        allow list: if isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(sessionId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['key', 'title', 'draftJson', 'turnsJson', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['key', 'botId', 'title', 'customTitle', 'draftJson', 'turnsJson', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+                         isValidStudioSession(incoming());
+
+        allow update: if isValidId(userId) &&
+                         isValidId(sessionId) &&
+                         isOwner(userId) &&
+                         isValidStudioSession(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['key', 'botId', 'title', 'customTitle', 'draftJson', 'turnsJson', 'updatedAtMs', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+      }
+    }
+
+    // --- CHARACTERS ---
+    match /characters/{characterId} {
+      allow get: if isValidId(characterId) &&
+                    isSignedIn() &&
+                    (existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+      allow list: if isSignedIn() &&
+                     (resource.data.ownerId == request.auth.uid || resource.data.visibility == 'PUBLIC');
+
+      allow create: if isValidId(characterId) &&
+                       isSignedIn() &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'ownerId', 'creatorName', 'name', 'intro', 'description',
+                         'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
+                         'disallowGroupChat', 'portraitStyle', 'worldbookCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerId', 'creatorName', 'name', 'gender', 'intro', 'description',
+                         'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
+                         'disallowGroupChat', 'portraitStyle', 'portraitData', 'avatarData', 'worldbookCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCharacter(incoming());
+
+      allow update: if isValidId(characterId) &&
+                       isSignedIn() &&
+                       isValidCharacter(incoming()) &&
+                       existing().ownerId == request.auth.uid &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'creatorName', 'name', 'gender', 'intro', 'description',
+                         'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
+                         'disallowGroupChat', 'portraitStyle', 'portraitData', 'avatarData', 'worldbookCount', 'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(characterId) &&
+                       isSignedIn() &&
+                       existing().ownerId == request.auth.uid;
+
+      // --- CHARACTER WORLDBOOK SUBCOLLECTION ---
+      match /worldbook/{entryId} {
+        allow get: if isValidId(characterId) &&
+                      isValidId(entryId) &&
+                      isSignedIn() &&
+                      (existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+        allow list: if isSignedIn() &&
+                       (resource.data.ownerId == request.auth.uid || resource.data.visibility == 'PUBLIC');
+
+        allow create: if isValidId(characterId) &&
+                         isValidId(entryId) &&
+                         isSignedIn() &&
+                         incoming().ownerId == request.auth.uid &&
+                         incoming().keys().hasAll(['ownerId', 'visibility', 'title', 'content', 'enabled', 'everyTurn', 'keywords', 'sortOrder', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'ownerId', 'visibility', 'title', 'content', 'enabled', 'everyTurn',
+                           'keywords', 'requireKeywords', 'excludeKeywords', 'wholeWord', 'stickyTurns',
+                           'sortOrder', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidWorldbookEntry(incoming()) &&
+                         get(/databases/$(database)/documents/characters/$(characterId)).data.ownerId == request.auth.uid;
+
+        allow update: if isValidId(characterId) &&
+                         isValidId(entryId) &&
+                         isSignedIn() &&
+                         isValidWorldbookEntry(incoming()) &&
+                         existing().ownerId == request.auth.uid &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'visibility', 'title', 'content', 'enabled', 'everyTurn',
+                           'keywords', 'requireKeywords', 'excludeKeywords', 'wholeWord', 'stickyTurns',
+                           'sortOrder', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(characterId) &&
+                         isValidId(entryId) &&
+                         isSignedIn() &&
+                         existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

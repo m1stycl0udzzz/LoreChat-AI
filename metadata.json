@@ -1,0 +1,6 @@
+{
+  "name": "LoreChat",
+  "description": "AI character roleplay chatbot with personas, keyword-triggered worldbooks, group chats, LoreChat Studio builder, and selectable Gemini chat models and styles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
