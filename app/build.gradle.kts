@@ -13,11 +13,11 @@ android {
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.lorechat.rkmvxz"
+    applicationId = "com.aistudio.lorechat.qvxwzm"
     minSdk = 24
     targetSdk = 37
-    versionCode = 27
-    versionName = "27.0"
+    versionCode = 42
+    versionName = "42.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

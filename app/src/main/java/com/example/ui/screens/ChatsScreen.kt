@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -68,6 +73,7 @@ import com.example.data.ChatModelOption
 import com.example.data.ChatSession
 import com.example.data.UiState
 import com.example.ui.components.CosmicCard
+import com.example.ui.components.FadeInEntrance
 import com.example.ui.components.FolderCreateDialog
 import com.example.ui.components.GlowPillButton
 import com.example.ui.components.MoveToFolderSheet
@@ -145,12 +151,71 @@ fun ChatsScreen(
             )
         }
 
+        if (foldersState is UiState.Error && chatsState !is UiState.Error) {
+            CosmicCard(
+                cornerRadius = 16.dp,
+                borderColor = extra.danger.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("folders_error_card"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = "Folders error",
+                        tint = extra.danger,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = foldersState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extra.danger,
+                    )
+                }
+            }
+        }
+
         when (chatsState) {
             is UiState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = extra.accent)
             }
             is UiState.Error -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(chatsState.message, color = extra.danger, textAlign = TextAlign.Center)
+                CosmicCard(
+                    cornerRadius = 22.dp,
+                    borderColor = extra.danger.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("chats_error_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Load error",
+                            tint = extra.danger,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Text(
+                            text = "Couldn't load chats",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = chatsState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = extra.danger,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
             }
             is UiState.Success -> {
                 val branchesByRoot = remember(chatsState.data) {
@@ -166,14 +231,14 @@ fun ChatsScreen(
                     }
                 }
                 if (rootChats.isEmpty()) {
-                    // Exact empty state from Screenshot 3
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 28.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    FadeInEntrance {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
                                 text = "No Active Stories Yet",
                                 style = MaterialTheme.typography.headlineSmall,
@@ -195,6 +260,7 @@ fun ChatsScreen(
                                 onClick = onCreateFirstBot,
                             )
                         }
+                    }
                     }
                 } else {
                     val q = searchQuery.trim().lowercase()
@@ -372,6 +438,11 @@ fun ChatsScreen(
                                     onToggleArchive = { onToggleArchive(session) },
                                     onDuplicate = { onDuplicateChat(session) },
                                     onDelete = { onDeleteChat(session.id) },
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(250, easing = FastOutSlowInEasing),
+                                        fadeOutSpec = tween(160),
+                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    ),
                                 )
                             }
                         }
@@ -436,6 +507,7 @@ private fun ChatRowCard(
     onToggleArchive: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val extra = LocalLoreColors.current
     val modelOption = ChatModelOption.fromKey(session.selectedModel)
@@ -446,7 +518,7 @@ private fun ChatRowCard(
         cornerRadius = 20.dp,
         borderColor = if (session.pinned) extra.accent.copy(alpha = 0.55f) else null,
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("chat_row_${session.id}"),
     ) {

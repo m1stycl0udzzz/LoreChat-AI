@@ -95,6 +95,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Wallpaper
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -117,6 +118,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -161,6 +163,7 @@ import com.example.ui.components.BotProfileModal
 import com.example.ui.components.BranchTreeOverlay
 import com.example.ui.components.ChatVersionHistorySheet
 import com.example.ui.components.CosmicCard
+import com.example.ui.components.FadeInEntrance
 import com.example.ui.components.ForkBranchDialog
 import com.example.ui.components.GlowPillButton
 import com.example.ui.components.GroupCastManagerSheet
@@ -219,6 +222,9 @@ fun ChatScreen(
     onSelectPersona: (String?) -> Unit,
     onSaveAdvanced: (Double, Long, String) -> Unit,
     onToggleWorldbookEntry: (String, Boolean) -> Unit,
+    onSnoozeWorldbookEntry: (String) -> Unit = {},
+    activeStickyWorldbookEntryIds: Set<String> = emptySet(),
+    snoozedWorldbookEntryIds: Set<String> = emptySet(),
     onEditWorldbook: (CharacterCard) -> Unit,
     onUpdateSceneCard: (location: String, time: String, mood: String) -> Unit,
     onUpdatePinnedMemories: (List<String>) -> Unit,
@@ -256,6 +262,9 @@ fun ChatScreen(
     onDeleteChat: () -> Unit,
     onDeleteMessage: (String) -> Unit,
     onCopiedToast: () -> Unit,
+    failedReplyMessage: String? = null,
+    isWelcomeInFlight: Boolean = false,
+    onRetryReply: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -357,9 +366,35 @@ fun ChatScreen(
         messages.lastOrNull { it.senderType == "BOT" && !it.isTwist }?.id
     }
 
+    LaunchedEffect(messages) {
+        val currentIds = messages.map { it.id }.toSet()
+        actionTargetMessage?.let { target ->
+            if (target.id !in currentIds) actionTargetMessage = null
+        }
+        editTargetMessage?.let { target ->
+            if (target.id !in currentIds) cancelInlineEdit()
+        }
+    }
+
+    var lastMsgCount by remember(session.id) { mutableIntStateOf(messages.size) }
+    var wasGenerating by remember(session.id) { mutableStateOf(false) }
+    var lastSuggestionCount by remember(session.id) { mutableIntStateOf(replySuggestions.size) }
     LaunchedEffect(messages.size, isGenerating, replySuggestions.size) {
         val total = messages.size + 1 + (if (isGenerating) 1 else 0)
-        if (total > 0) listState.animateScrollToItem(total - 1)
+        val grew = messages.size > lastMsgCount
+        val startedGenerating = isGenerating && !wasGenerating
+        val gotSuggestions = replySuggestions.size > lastSuggestionCount
+        if (total > 0 && (grew || startedGenerating || gotSuggestions)) {
+            listState.animateScrollToItem(total - 1)
+        } else if (total > 0 && messages.size < lastMsgCount) {
+            val maxValidIndex = (total - 1).coerceAtLeast(0)
+            if (listState.firstVisibleItemIndex > maxValidIndex) {
+                listState.scrollToItem(maxValidIndex)
+            }
+        }
+        lastMsgCount = messages.size
+        wasGenerating = isGenerating
+        lastSuggestionCount = replySuggestions.size
     }
 
     var hudHidden by remember(session.id) { mutableStateOf(false) }
@@ -735,134 +770,254 @@ fun ChatScreen(
                     }
                 }
 
-                if (messages.isEmpty() && !isGenerating) {
-                    val awaitingWelcome = !isGroup && !primaryChar?.welcomeMessage.isNullOrBlank()
-                    item(key = "starter_prompt") {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = Color.Black.copy(alpha = 0.42f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .combinedClickable(
-                                    onClick = {},
-                                    onDoubleClick = toggleHudIfImmersion,
-                                ),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                if (messagesState is UiState.Error) {
+                    item(key = "messages_error_card") {
+                        FadeInEntrance(durationMillis = 220) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = extra.danger.copy(alpha = 0.22f),
+                                border = BorderStroke(1.dp, extra.danger.copy(alpha = 0.72f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("chat_messages_error_card"),
                             ) {
-                                if (awaitingWelcome) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = extra.accent,
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Warning,
+                                        contentDescription = "Chat error",
+                                        tint = extra.danger,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Text(
+                                        text = messagesState.message,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
-                                Text(
-                                    text = when {
-                                        awaitingWelcome -> "Starting the scene with ${session.title}…"
-                                        isGroup -> "Tap a character's icon below to make them speak, or send a message to kick things off!"
-                                        else -> "Send a message below to begin the scene with ${session.title}."
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Color.White.copy(alpha = 0.84f),
-                                )
                             }
                         }
                     }
                 }
 
-                items(messages, key = { it.id }) { msg ->
-                    val avatarUri = when (msg.senderType) {
-                        "USER" -> personasById[msg.senderId]?.let { it.avatarData ?: it.portraitData }
-                        else -> membersById[msg.senderId]?.let { it.avatarData ?: it.portraitData }
-                    }
-                    val regeneratingMatch = (streamingState as? StreamingState.Generating)
-                        ?.takeIf { isGenerating && it.regeneratingMessageId == msg.id }
-                    if (regeneratingMatch != null) {
-                        StreamingMessageItem(
-                            speakerName = regeneratingMatch.speakerName,
-                            speakerStyle = regeneratingMatch.speakerStyle,
-                            avatarData = avatarUri,
-                            partialText = regeneratingMatch.partialText,
-                            triggeredLore = regeneratingMatch.triggeredLore,
-                            immersionMode = immersionMode,
-                            adaptivePalette = adaptiveChatPalette,
-                            isRegenerating = true,
-                            onDoubleTap = toggleHudIfImmersion,
-                        )
-                    } else {
-                        val resolvedContent = msg.resolvedContent()
-                        val displayMsg = when {
-                            msg.senderType == "BOT" && resolvedContent.contains("{{") -> {
-                                msg.copy(content = formatPlaceholderText(resolvedContent, msg.senderName, activePersona))
+                if (messages.isEmpty() && !isGenerating && messagesState !is UiState.Error) {
+                    val isLoadingMessages = messagesState is UiState.Loading
+                    val awaitingWelcome = isLoadingMessages || (isWelcomeInFlight && !isGroup && !primaryChar?.welcomeMessage.isNullOrBlank())
+                    item(key = "starter_prompt") {
+                        FadeInEntrance(durationMillis = 280) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.Black.copy(alpha = 0.42f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .combinedClickable(
+                                        onClick = {},
+                                        onDoubleClick = toggleHudIfImmersion,
+                                    ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    if (awaitingWelcome) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = extra.accent,
+                                        )
+                                    }
+                                    Text(
+                                        text = when {
+                                            awaitingWelcome -> "Starting the scene with ${session.title}…"
+                                            isGroup -> "Tap a character's icon below to make them speak, or send a message to kick things off!"
+                                            else -> "Send a message below to begin the scene with ${session.title}."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White.copy(alpha = 0.84f),
+                                    )
+                                }
                             }
-                            resolvedContent != msg.content -> msg.copy(content = resolvedContent)
-                            else -> msg
                         }
-                        val isLatestBot = msg.id == latestBotMessageId
-                        val isPinnedMemory = memoryFactForMessage(msg) in pinnedMemorySet
-                        ChatMessageItem(
-                            message = displayMsg,
-                            avatarData = avatarUri,
-                            immersionMode = immersionMode,
-                            hudVisible = hudVisible,
-                            adaptivePalette = adaptiveChatPalette,
-                            showBottomActions = isLatestBot && !isGenerating && !isBantering,
-                            isPinnedMemory = isPinnedMemory,
-                            isLoadingSuggestions = isLatestBot && isLoadingSuggestions,
-                            replySuggestions = if (isLatestBot) replySuggestions else emptyList(),
-                            onOpenActions = { actionTargetMessage = msg },
-                            onDoubleTap = toggleHudIfImmersion,
-                            onInspectLore = { details -> loreInspectorDetails = details },
-                            onSelectVariant = { nextIdx -> onSelectVariant(msg, nextIdx) },
-                            onEditQuick = { beginInlineEdit(msg) },
-                            onRegenerateQuick = {
-                                onClearSuggestions()
-                                onRegenerateMessage(msg)
-                            },
-                            onSuggestionsQuick = onGenerateSuggestions,
-                            onPickSuggestion = { suggestion ->
-                                composerText = suggestion
-                                hydratedDraft = true
-                                hudHidden = false
-                                onSaveDraft(suggestion)
-                                onClearSuggestions()
-                            },
-                            onDismissSuggestions = onClearSuggestions,
-                            onCopy = {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cb.setPrimaryClip(ClipData.newPlainText("LoreChat Message", displayMsg.content))
-                                onCopiedToast()
-                            },
-                            onDelete = { onDeleteMessage(msg.id) },
-                        )
+                    }
+                }
+
+                items(messages, key = { it.id.ifBlank { "msg_${it.hashCode()}" } }) { msg ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(240, easing = FastOutSlowInEasing),
+                                fadeOutSpec = tween(160),
+                            ),
+                    ) {
+                        val avatarUri = when (msg.senderType) {
+                            "USER" -> personasById[msg.senderId]?.let { it.avatarData ?: it.portraitData }
+                            else -> membersById[msg.senderId]?.let { it.avatarData ?: it.portraitData }
+                        }
+                        val regeneratingMatch = (streamingState as? StreamingState.Generating)
+                            ?.takeIf { isGenerating && it.regeneratingMessageId == msg.id }
+                        if (regeneratingMatch != null) {
+                            StreamingMessageItem(
+                                speakerName = regeneratingMatch.speakerName,
+                                speakerStyle = regeneratingMatch.speakerStyle,
+                                avatarData = avatarUri,
+                                partialText = regeneratingMatch.partialText,
+                                triggeredLore = regeneratingMatch.triggeredLore,
+                                immersionMode = immersionMode,
+                                adaptivePalette = adaptiveChatPalette,
+                                isRegenerating = true,
+                                onDoubleTap = toggleHudIfImmersion,
+                            )
+                        } else {
+                            val resolvedContent = msg.resolvedContent()
+                            val displayMsg = when {
+                                msg.senderType == "BOT" && resolvedContent.contains("{{") -> {
+                                    msg.copy(content = formatPlaceholderText(resolvedContent, msg.senderName, activePersona))
+                                }
+                                resolvedContent != msg.content -> msg.copy(content = resolvedContent)
+                                else -> msg
+                            }
+                            val isLatestBot = msg.id == latestBotMessageId
+                            val isPinnedMemory = memoryFactForMessage(msg) in pinnedMemorySet
+                            ChatMessageItem(
+                                message = displayMsg,
+                                avatarData = avatarUri,
+                                immersionMode = immersionMode,
+                                hudVisible = hudVisible,
+                                adaptivePalette = adaptiveChatPalette,
+                                showBottomActions = isLatestBot && !isGenerating && !isBantering,
+                                isPinnedMemory = isPinnedMemory,
+                                isLoadingSuggestions = isLatestBot && isLoadingSuggestions,
+                                replySuggestions = if (isLatestBot) replySuggestions else emptyList(),
+                                onOpenActions = { actionTargetMessage = msg },
+                                onDoubleTap = toggleHudIfImmersion,
+                                onInspectLore = { details -> loreInspectorDetails = details },
+                                onSelectVariant = { nextIdx -> onSelectVariant(msg, nextIdx) },
+                                onEditQuick = { beginInlineEdit(msg) },
+                                onRegenerateQuick = {
+                                    onClearSuggestions()
+                                    onRegenerateMessage(msg)
+                                },
+                                onSuggestionsQuick = onGenerateSuggestions,
+                                onPickSuggestion = { suggestion ->
+                                    composerText = suggestion
+                                    hydratedDraft = true
+                                    hudHidden = false
+                                    onSaveDraft(suggestion)
+                                    onClearSuggestions()
+                                },
+                                onDismissSuggestions = onClearSuggestions,
+                                onCopy = {
+                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cb.setPrimaryClip(ClipData.newPlainText("LoreChat Message", displayMsg.content))
+                                    onCopiedToast()
+                                },
+                                onDelete = { onDeleteMessage(msg.id) },
+                            )
+                        }
                     }
                 }
 
                 if (isGenerating && streamingState is StreamingState.Generating && streamingState.regeneratingMessageId == null) {
                     item(key = "streaming_bubble") {
-                        val spk = members.firstOrNull { it.name == streamingState.speakerName }
-                        StreamingMessageItem(
-                            speakerName = streamingState.speakerName,
-                            speakerStyle = streamingState.speakerStyle,
-                            avatarData = spk?.avatarData ?: spk?.portraitData,
-                            partialText = streamingState.partialText,
-                            triggeredLore = streamingState.triggeredLore,
-                            immersionMode = immersionMode,
-                            adaptivePalette = adaptiveChatPalette,
-                            isRegenerating = false,
-                            onDoubleTap = toggleHudIfImmersion,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(220, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(140),
+                                ),
+                        ) {
+                            val spk = members.firstOrNull { it.name == streamingState.speakerName }
+                            StreamingMessageItem(
+                                speakerName = streamingState.speakerName,
+                                speakerStyle = streamingState.speakerStyle,
+                                avatarData = spk?.avatarData ?: spk?.portraitData,
+                                partialText = streamingState.partialText,
+                                triggeredLore = streamingState.triggeredLore,
+                                immersionMode = immersionMode,
+                                adaptivePalette = adaptiveChatPalette,
+                                isRegenerating = false,
+                                onDoubleTap = toggleHudIfImmersion,
+                            )
+                        }
                     }
                 }
             }
 
             Column(modifier = Modifier.fillMaxWidth()) {
+
+            AnimatedVisibility(
+                visible = !failedReplyMessage.isNullOrBlank() && !isGenerating && !isBantering,
+                enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+                exit = fadeOut(tween(150)) + shrinkVertically(tween(150)),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = extra.danger.copy(alpha = 0.24f),
+                    border = BorderStroke(1.dp, extra.danger.copy(alpha = 0.72f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("chat_failed_reply_banner"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Reply error",
+                            tint = extra.danger,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = failedReplyMessage.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = extra.accent.copy(alpha = 0.92f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .testTag("chat_retry_reply_button")
+                                .clickable(onClick = onRetryReply),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Retry bot reply",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Retry reply",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             if (isBantering) {
                 Surface(
@@ -1517,6 +1672,8 @@ fun ChatScreen(
             worldbookCharacterIds = worldbookCharacterIds,
             disabledEntryIds = session.disabledWorldbookEntryIds.toSet(),
             activePersistentEntryIds = session.activePersistentWorldbookEntryIds.toSet(),
+            activeStickyEntryIds = activeStickyWorldbookEntryIds,
+            snoozedEntryIds = snoozedWorldbookEntryIds,
             currentUserId = currentUserId,
             initialFocusEntryId = worldbookFocusEntryId,
             onDismiss = {
@@ -1525,6 +1682,7 @@ fun ChatScreen(
             },
             onCopied = onCopiedToast,
             onToggleEntryForChat = onToggleWorldbookEntry,
+            onSnoozeUntilNextKeyword = onSnoozeWorldbookEntry,
             onEditOwnerWorldbook = { ownedBot ->
                 if (ownedBot.ownerId == currentUserId) {
                     showWorldbookViewer = false
@@ -2786,7 +2944,7 @@ private fun ChatSettingsSheet(
                 Slider(
                     value = depth.toFloat(),
                     onValueChange = { depth = it.toLong() },
-                    valueRange = 4f..80f,
+                    valueRange = 4f..150f,
                     colors = SliderDefaults.colors(thumbColor = extra.accent, activeTrackColor = extra.accent),
                 )
             }

@@ -522,7 +522,7 @@ fun BotProfileModal(
             icon = { Icon(Icons.Rounded.Warning, null, tint = extra.danger) },
             title = { Text("Delete ${character.name}?") },
             text = {
-                Text("This permanently deletes this bot and its worldbook entries. This cannot be undone.")
+                Text("This permanently deletes this bot, its worldbook entries, and its solo chats. This cannot be undone.")
             },
             confirmButton = {
                 TextButton(

@@ -58,10 +58,12 @@ service cloud.firestore {
              data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 80 &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
              (!('gender' in data) || (data.gender is string && data.gender in ['', 'MALE', 'FEMALE', 'OTHER'])) &&
-             data.intro is string && data.intro.size() <= 2500 &&
-             data.description is string && data.description.size() >= 1 && data.description.size() <= 6000 &&
-             data.exampleDialogue is string && data.exampleDialogue.size() <= 3500 &&
-             data.welcomeMessage is string && data.welcomeMessage.size() <= 3000 &&
+             data.intro is string && data.intro.size() <= 8000 &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 20000 &&
+             (!('directives' in data) || (data.directives is string && data.directives.size() <= 8000)) &&
+             (!('limitations' in data) || (data.limitations is string && data.limitations.size() <= 8000)) &&
+             data.exampleDialogue is string && data.exampleDialogue.size() <= 10000 &&
+             data.welcomeMessage is string && data.welcomeMessage.size() <= 10000 &&
              isValidStringList(data.tags, 5) &&
              data.visibility in ['PRIVATE', 'PUBLIC'] &&
              data.disallowGroupChat is bool &&
@@ -77,7 +79,7 @@ service cloud.firestore {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.visibility in ['PRIVATE', 'PUBLIC'] &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
-             data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 15000 &&
              data.enabled is bool &&
              data.everyTurn is bool &&
              isValidStringList(data.keywords, 100) &&
@@ -125,7 +127,7 @@ service cloud.firestore {
              data.selectedModel in ['BOLT_LITE', 'SPARK_RP', 'HYDROGEN', 'HYDROGEN_STORY', 'FLASH_PRO', 'FLASH_NOVEL'] &&
              data.chatStyle in ['DETAILED', 'CONCISE', 'NOVEL', 'CASUAL', 'DRAMATIC', 'PLAYFUL'] &&
              (data.temperature is int || data.temperature is float) && data.temperature >= 0.0 && data.temperature <= 1.5 &&
-             data.memoryDepth is int && data.memoryDepth >= 4 && data.memoryDepth <= 80 &&
+             data.memoryDepth is int && data.memoryDepth >= 4 && data.memoryDepth <= 150 &&
              data.customInstructions is string && data.customInstructions.size() <= 1000 &&
              data.lastMessagePreview is string && data.lastMessagePreview.size() <= 300 &&
              data.lastSpeakerName is string && data.lastSpeakerName.size() <= 80 &&
@@ -178,8 +180,8 @@ service cloud.firestore {
              (!('botId' in data) || data.botId == null || (data.botId is string && data.botId.size() <= 128)) &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              (!('customTitle' in data) || data.customTitle is bool) &&
-             data.draftJson is string && data.draftJson.size() <= 200000 &&
-             data.turnsJson is string && data.turnsJson.size() <= 500000 &&
+             data.draftJson is string && data.draftJson.size() <= 280000 &&
+             data.turnsJson is string && data.turnsJson.size() <= 660000 &&
              data.updatedAtMs is int && data.updatedAtMs >= 0 &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
@@ -370,7 +372,7 @@ service cloud.firestore {
     match /characters/{characterId} {
       allow get: if isValidId(characterId) &&
                     isSignedIn() &&
-                    (existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
+                    (resource == null || existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
 
       allow list: if isSignedIn() &&
                      (resource.data.ownerId == request.auth.uid || resource.data.visibility == 'PUBLIC');
@@ -385,7 +387,7 @@ service cloud.firestore {
                        ]) &&
                        incoming().keys().hasOnly([
                          'ownerId', 'creatorName', 'name', 'gender', 'intro', 'description',
-                         'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
+                         'directives', 'limitations', 'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
                          'disallowGroupChat', 'portraitStyle', 'portraitData', 'avatarData', 'worldbookCount', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidCharacter(incoming());
@@ -398,7 +400,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'creatorName', 'name', 'gender', 'intro', 'description',
-                         'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
+                         'directives', 'limitations', 'exampleDialogue', 'welcomeMessage', 'tags', 'visibility',
                          'disallowGroupChat', 'portraitStyle', 'portraitData', 'avatarData', 'worldbookCount', 'updatedAt'
                        ]);
 
@@ -411,7 +413,7 @@ service cloud.firestore {
         allow get: if isValidId(characterId) &&
                       isValidId(entryId) &&
                       isSignedIn() &&
-                      (existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
+                      (resource == null || existing().ownerId == request.auth.uid || existing().visibility == 'PUBLIC');
 
         allow list: if isSignedIn() &&
                        (resource.data.ownerId == request.auth.uid || resource.data.visibility == 'PUBLIC');

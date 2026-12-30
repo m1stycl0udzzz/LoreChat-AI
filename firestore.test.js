@@ -646,3 +646,168 @@ test("Chat styles allow DRAMATIC and PLAYFUL and reject invalid values", async (
     })
   );
 });
+
+test("Characters support directives and limitations up to 8000 chars and reject oversized values", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const charRef = alice.collection("characters").doc("char_limits");
+
+  // Create with optional directives and limitations succeeds
+  await assertSucceeds(
+    charRef.set({
+      ...sampleCharacter(ALICE_UID, "PRIVATE"),
+      directives: "Always stay in role and use active roster names.",
+      limitations: "Do not break character. Never speak for {{user}}.",
+    })
+  );
+
+  // Update directives & limitations within 8000 chars succeeds
+  await assertSucceeds(
+    charRef.update({
+      directives: "d".repeat(8000),
+      limitations: "x".repeat(8000),
+      updatedAt: nowMinus(500),
+    })
+  );
+
+  // Oversized directives or limitations (> 8000 chars) fail
+  await assertFails(
+    charRef.update({
+      directives: "d".repeat(8001),
+      updatedAt: nowMinus(400),
+    })
+  );
+  await assertFails(
+    charRef.update({
+      limitations: "x".repeat(8001),
+      updatedAt: nowMinus(400),
+    })
+  );
+});
+
+test("Signed-in users can check missing character/worldbook docs without PERMISSION_DENIED and deleteCharacter cleanup succeeds", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bob = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = nowMinus(5000);
+
+  // Checking non-existent character or worldbook docs returns missing (no null resource rule crash)
+  const missingCharSnap = await assertSucceeds(alice.collection("characters").doc("non_existent_bot").get());
+  if (missingCharSnap.exists) throw new Error("Expected missing character doc not to exist");
+  const missingWbSnap = await assertSucceeds(
+    alice.collection("characters").doc("non_existent_bot").collection("worldbook").doc("non_existent_wb").get()
+  );
+  if (missingWbSnap.exists) throw new Error("Expected missing worldbook doc not to exist");
+
+  // Seed owned bot, worldbook, solo chat, group chat, favorite, and studio session
+  await assertSucceeds(alice.collection("characters").doc("char_del").set(sampleCharacter(ALICE_UID, "PUBLIC")));
+  await assertSucceeds(
+    alice.collection("characters").doc("char_del").collection("worldbook").doc("wb_1").set(
+      sampleWorldbookEntry(ALICE_UID, "PUBLIC")
+    )
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("favorites").doc("char_del").set({
+      characterId: "char_del",
+      createdAt: ts,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("studioSessions").doc("bot_char_del").set({
+      key: "bot_char_del",
+      botId: "char_del",
+      title: "Aurelius",
+      customTitle: false,
+      draftJson: "{}",
+      turnsJson: "[]",
+      updatedAtMs: 1000,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_solo").set({
+      title: "Aurelius",
+      chatType: "SOLO",
+      memberIds: ["char_del"],
+      memberNames: ["Aurelius"],
+      memberStyles: ["TEAL"],
+      selectedModel: "BOLT_LITE",
+      chatStyle: "DETAILED",
+      temperature: 0.85,
+      memoryDepth: 32,
+      customInstructions: "",
+      lastMessagePreview: "Hi",
+      lastSpeakerName: "Aurelius",
+      messageCount: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_solo").collection("messages").doc("m_1").set({
+      senderType: "BOT",
+      senderId: "char_del",
+      senderName: "Aurelius",
+      senderStyle: "TEAL",
+      content: "Hello!",
+      modelUsed: "Intro",
+      triggeredLore: [],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_group").set({
+      title: "Squad",
+      chatType: "GROUP",
+      memberIds: ["char_del", "char_other"],
+      memberNames: ["Aurelius", "Nora"],
+      memberStyles: ["TEAL", "PLUM"],
+      mutedMemberIds: ["char_del"],
+      relationships: ["char_del|char_other|Friends|Team"],
+      selectedModel: "BOLT_LITE",
+      chatStyle: "DETAILED",
+      temperature: 0.85,
+      memoryDepth: 32,
+      customInstructions: "",
+      lastMessagePreview: "Group started",
+      lastSpeakerName: "Aurelius",
+      messageCount: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Cross-user cannot delete Alice's worldbook, character, favorite, studio session, or chats
+  await assertFails(
+    bob.collection("characters").doc("char_del").collection("worldbook").doc("wb_1").delete()
+  );
+  await assertFails(bob.collection("characters").doc("char_del").delete());
+  await assertFails(bob.collection("users").doc(ALICE_UID).collection("favorites").doc("char_del").delete());
+  await assertFails(bob.collection("users").doc(ALICE_UID).collection("studioSessions").doc("bot_char_del").delete());
+  await assertFails(bob.collection("users").doc(ALICE_UID).collection("chats").doc("chat_solo").delete());
+
+  // Alice executes full deleteCharacter cascade cleanly
+  await assertSucceeds(
+    alice.collection("characters").doc("char_del").collection("worldbook").where("ownerId", "==", ALICE_UID).get()
+  );
+  await assertSucceeds(
+    alice.collection("characters").doc("char_del").collection("worldbook").doc("wb_1").delete()
+  );
+  await assertSucceeds(alice.collection("characters").doc("char_del").delete());
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_group").update({
+      memberIds: ["char_other"],
+      memberNames: ["Nora"],
+      memberStyles: ["PLUM"],
+      mutedMemberIds: [],
+      relationships: [],
+      updatedAt: nowMinus(400),
+    })
+  );
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_solo").collection("messages").doc("m_1").delete()
+  );
+  await assertSucceeds(alice.collection("users").doc(ALICE_UID).collection("chats").doc("chat_solo").delete());
+  await assertSucceeds(alice.collection("users").doc(ALICE_UID).collection("favorites").doc("char_del").delete());
+  await assertSucceeds(alice.collection("users").doc(ALICE_UID).collection("studioSessions").doc("bot_char_del").delete());
+});

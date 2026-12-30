@@ -5,8 +5,8 @@ import org.json.JSONObject
 
 object StudioSessionCodec {
     private const val MAX_STORED_TURNS = 80
-    private const val MAX_DRAFT_JSON_CHARS = 180_000
-    private const val MAX_TURNS_JSON_CHARS = 480_000
+    private const val MAX_DRAFT_JSON_CHARS = 260_000
+    private const val MAX_TURNS_JSON_CHARS = 640_000
 
     fun sanitizeSessionKey(raw: String): String {
         val cleaned = raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
@@ -14,8 +14,41 @@ object StudioSessionCodec {
     }
 
     fun encodeDraft(draft: CharacterDraft): String {
-        val json = draftToJson(draft, includeBeforeSnapshots = true)
-        return json.toString().take(MAX_DRAFT_JSON_CHARS)
+        var encoded = draftToJson(draft, includeBeforeSnapshots = true).toString()
+        if (encoded.length <= MAX_DRAFT_JSON_CHARS) return encoded
+
+        // Trim oversized worldbook entries gracefully using binary search to avoid O(N^2) JSON serialization
+        if (draft.worldbook.isNotEmpty()) {
+            var low = 0
+            var high = draft.worldbook.size
+            var best = ""
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                val candidate = draftToJson(
+                    draft.copy(worldbook = draft.worldbook.take(mid)),
+                    includeBeforeSnapshots = true,
+                ).toString()
+                if (candidate.length <= MAX_DRAFT_JSON_CHARS) {
+                    best = candidate
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (best.isNotEmpty()) return best
+        }
+        if (encoded.length <= MAX_DRAFT_JSON_CHARS) return encoded
+
+        // Last resort: safely clip text fields inside JSON so it always parses cleanly
+        val safeDraft = draft.copy(
+            intro = draft.intro.take(8000),
+            description = draft.description.take(20000),
+            limitations = draft.limitations.take(8000),
+            exampleDialogue = draft.exampleDialogue.take(10000),
+            welcomeMessage = draft.welcomeMessage.take(10000),
+            worldbook = emptyList(),
+        )
+        return draftToJson(safeDraft, includeBeforeSnapshots = false).toString()
     }
 
     fun decodeDraft(raw: String): CharacterDraft {
@@ -29,22 +62,59 @@ object StudioSessionCodec {
 
     fun encodeTurns(turns: List<StudioTurn>): String {
         val trimmed = turns.takeLast(MAX_STORED_TURNS)
-        val arr = JSONArray()
-        trimmed.forEach { turn ->
-            arr.put(turnToJson(turn))
-        }
-        var encoded = arr.toString()
-        if (encoded.length > MAX_TURNS_JSON_CHARS && trimmed.size > 1) {
-            // Drop oldest turns until comfortably inside Firestore rule limit
-            var dropCount = 1
-            while (encoded.length > MAX_TURNS_JSON_CHARS && dropCount < trimmed.size) {
-                val smaller = JSONArray()
-                trimmed.drop(dropCount).forEach { smaller.put(turnToJson(it)) }
-                encoded = smaller.toString()
-                dropCount++
+        fun serialize(list: List<StudioTurn>, includeBefore: Boolean, maxTextChars: Int? = null): String {
+            val arr = JSONArray()
+            list.forEach { turn ->
+                val adjusted = if (maxTextChars != null && turn.text.length > maxTextChars) {
+                    turn.copy(text = turn.text.take(maxTextChars))
+                } else {
+                    turn
+                }
+                val withProposal = if (!includeBefore && adjusted.proposal?.beforeSnapshot != null) {
+                    adjusted.copy(proposal = adjusted.proposal.copy(beforeSnapshot = null))
+                } else {
+                    adjusted
+                }
+                arr.put(turnToJson(withProposal))
             }
+            return arr.toString()
         }
-        return encoded.take(MAX_TURNS_JSON_CHARS)
+
+        var encoded = serialize(trimmed, includeBefore = true)
+        if (encoded.length <= MAX_TURNS_JSON_CHARS) return encoded
+
+        // First strip heavy beforeSnapshot payloads from older turns before dropping messages
+        encoded = serialize(trimmed, includeBefore = false)
+        if (encoded.length <= MAX_TURNS_JSON_CHARS) return encoded
+
+        // Drop oldest turns using binary search so we don't re-serialize 80 times on huge histories
+        if (trimmed.size > 1) {
+            var low = 1
+            var high = trimmed.size - 1
+            var best = ""
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                val candidate = serialize(trimmed.drop(mid), includeBefore = false)
+                if (candidate.length <= MAX_TURNS_JSON_CHARS) {
+                    best = candidate
+                    high = mid - 1
+                } else {
+                    low = mid + 1
+                }
+            }
+            if (best.isNotEmpty()) return best
+        }
+        if (encoded.length <= MAX_TURNS_JSON_CHARS) return encoded
+
+        // Final safeguard if a single massive turn still exceeds limit: keep valid JSON
+        val lastOnly = trimmed.takeLast(1)
+        val compact = serialize(lastOnly, includeBefore = false, maxTextChars = 20_000)
+        return if (compact.length <= MAX_TURNS_JSON_CHARS) {
+            compact
+        } else {
+            val bareLast = lastOnly.map { it.copy(proposal = null, text = it.text.take(10_000)) }
+            serialize(bareLast, includeBefore = false)
+        }
     }
 
     fun decodeTurns(raw: String): List<StudioTurn> {
@@ -69,6 +139,8 @@ object StudioSessionCodec {
             put("gender", d.gender)
             put("intro", d.intro)
             put("description", d.description)
+            put("directives", d.directives)
+            put("limitations", d.limitations)
             put("exampleDialogue", d.exampleDialogue)
             put("welcomeMessage", d.welcomeMessage)
             put("tags", JSONArray(d.tags))
@@ -90,6 +162,8 @@ object StudioSessionCodec {
             gender = obj.optString("gender"),
             intro = obj.optString("intro"),
             description = obj.optString("description"),
+            directives = obj.optString("directives"),
+            limitations = obj.optString("limitations"),
             exampleDialogue = obj.optString("exampleDialogue"),
             welcomeMessage = obj.optString("welcomeMessage"),
             tags = readStringList(obj.optJSONArray("tags")),
@@ -143,6 +217,8 @@ object StudioSessionCodec {
             p.gender?.let { put("gender", it) }
             p.intro?.let { put("intro", it) }
             p.description?.let { put("description", it) }
+            p.directives?.let { put("directives", it) }
+            p.limitations?.let { put("limitations", it) }
             p.exampleDialogue?.let { put("exampleDialogue", it) }
             p.welcomeMessage?.let { put("welcomeMessage", it) }
             p.tags?.let { put("tags", JSONArray(it)) }
@@ -165,6 +241,8 @@ object StudioSessionCodec {
             gender = obj.optString("gender").takeIf { obj.has("gender") && !obj.isNull("gender") },
             intro = obj.optString("intro").takeIf { obj.has("intro") && !obj.isNull("intro") },
             description = obj.optString("description").takeIf { obj.has("description") && !obj.isNull("description") },
+            directives = obj.optString("directives").takeIf { obj.has("directives") && !obj.isNull("directives") },
+            limitations = obj.optString("limitations").takeIf { obj.has("limitations") && !obj.isNull("limitations") },
             exampleDialogue = obj.optString("exampleDialogue").takeIf { obj.has("exampleDialogue") && !obj.isNull("exampleDialogue") },
             welcomeMessage = obj.optString("welcomeMessage").takeIf { obj.has("welcomeMessage") && !obj.isNull("welcomeMessage") },
             tags = if (obj.has("tags") && !obj.isNull("tags")) readStringList(obj.optJSONArray("tags")) else null,
@@ -196,6 +274,12 @@ object StudioSessionCodec {
             if (t.modeLabel.isNotBlank()) {
                 put("modeLabel", t.modeLabel)
             }
+            if (t.isError) {
+                put("isError", true)
+            }
+            if (t.retryPrompt.isNotBlank()) {
+                put("retryPrompt", t.retryPrompt)
+            }
         }
 
     private fun jsonToTurn(obj: JSONObject): StudioTurn =
@@ -207,6 +291,8 @@ object StudioSessionCodec {
             thinkingSteps = readStringList(obj.optJSONArray("thinkingSteps")),
             analysisNotes = readStringList(obj.optJSONArray("analysisNotes")),
             modeLabel = obj.optString("modeLabel"),
+            isError = obj.optBoolean("isError", false),
+            retryPrompt = obj.optString("retryPrompt"),
         )
 
     private fun readStringListAllowEmpty(arr: JSONArray?): List<String> {

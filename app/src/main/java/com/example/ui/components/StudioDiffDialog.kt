@@ -202,6 +202,12 @@ fun StudioDiffDialog(
             proposal.description?.let { next ->
                 add(DiffSectionData("Description", computeLineDiff(base.description, next), next))
             }
+            proposal.directives?.let { next ->
+                add(DiffSectionData("Must-Do Rules (Optional)", computeLineDiff(base.directives, next), next))
+            }
+            proposal.limitations?.let { next ->
+                add(DiffSectionData("Limitations (Optional)", computeLineDiff(base.limitations, next), next))
+            }
             proposal.welcomeMessage?.let { next ->
                 add(DiffSectionData("Welcome message", computeLineDiff(base.welcomeMessage, next), next))
             }

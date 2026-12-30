@@ -1,10 +1,20 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -49,9 +59,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -76,6 +90,26 @@ fun CosmicBackdrop(
     val arcColor = if (extra.isDark) extra.accent.copy(alpha = 0.10f) else extra.accent.copy(alpha = 0.08f)
     val starColor = if (extra.isDark) Color(0xFFDCD3FF) else extra.accent
 
+    val infinite = rememberInfiniteTransition(label = "cosmic_ambient")
+    val driftPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 16000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "nebula_drift",
+    )
+    val twinklePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 5200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "star_twinkle",
+    )
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -84,16 +118,29 @@ fun CosmicBackdrop(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
+            val dx = sin(driftPhase) * w * 0.08f
+            val dy = cos(driftPhase * 0.7f) * h * 0.03f
 
-            // Subtle ambient top radial glow
+            // Living ambient top radial glow
             drawRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        extra.accent.copy(alpha = if (extra.isDark) 0.11f else 0.07f),
+                        extra.accent.copy(alpha = if (extra.isDark) 0.14f else 0.085f),
                         Color.Transparent,
                     ),
-                    center = Offset(w * 0.5f, h * 0.12f),
-                    radius = w * 0.95f,
+                    center = Offset(w * 0.5f + dx, h * 0.12f + dy),
+                    radius = w * 0.98f,
+                )
+            )
+            // Soft secondary lower-corner nebula wash
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        extra.accentSecondary.copy(alpha = if (extra.isDark) 0.08f else 0.05f),
+                        Color.Transparent,
+                    ),
+                    center = Offset(w * 0.82f - dx * 0.8f, h * 0.82f - dy),
+                    radius = w * 0.78f,
                 )
             )
 
@@ -114,11 +161,11 @@ fun CosmicBackdrop(
             drawCircle(
                 color = arcColor,
                 radius = w * 0.62f,
-                center = Offset(w * 0.5f, h * 0.36f),
+                center = Offset(w * 0.5f, h * 0.36f + dy * 0.4f),
                 style = Stroke(width = 1.5f),
             )
 
-            // Tiny twinkling dust particles (deterministic layout)
+            // Gently twinkling dust particles (deterministic layout)
             val points = listOf(
                 0.12f to 0.09f, 0.31f to 0.18f, 0.78f to 0.14f, 0.88f to 0.27f,
                 0.08f to 0.39f, 0.65f to 0.31f, 0.22f to 0.48f, 0.73f to 0.54f,
@@ -126,9 +173,11 @@ fun CosmicBackdrop(
                 0.92f to 0.45f, 0.36f to 0.61f, 0.62f to 0.88f, 0.19f to 0.25f,
             )
             points.forEachIndexed { idx, (px, py) ->
-                val radius = if (idx % 3 == 0) 2.4f else 1.6f
+                val radius = if (idx % 3 == 0) 2.6f else 1.7f
+                val pulse = 0.55f + 0.45f * sin(twinklePhase + idx * 0.9f)
+                val baseAlpha = if (idx % 2 == 0) 0.34f else 0.20f
                 drawCircle(
-                    color = starColor.copy(alpha = if (idx % 2 == 0) 0.30f else 0.18f),
+                    color = starColor.copy(alpha = (baseAlpha * pulse).coerceIn(0.06f, 0.42f)),
                     radius = radius,
                     center = Offset(w * px, h * py),
                 )
@@ -343,9 +392,34 @@ fun PortraitArt(
     }
 }
 
+@Composable
+fun FadeInEntrance(
+    modifier: Modifier = Modifier,
+    delayMillis: Int = 0,
+    durationMillis: Int = 280,
+    content: @Composable () -> Unit,
+) {
+    val state = remember {
+        MutableTransitionState(false).apply { targetState = true }
+    }
+    AnimatedVisibility(
+        visibleState = state,
+        modifier = modifier,
+        enter = fadeIn(
+            animationSpec = tween(durationMillis = durationMillis, delayMillis = delayMillis, easing = FastOutSlowInEasing)
+        ) + slideInVertically(
+            animationSpec = tween(durationMillis = durationMillis + 40, delayMillis = delayMillis, easing = FastOutSlowInEasing),
+            initialOffsetY = { (it * 0.12f).toInt().coerceIn(8, 28) },
+        ),
+    ) {
+        content()
+    }
+}
+
 /**
- * Formats *action beats* in softer italics, "spoken dialogue" (straight or curly quotes) in crisp bold,
- * and plain unformatted text in regular default style.
+ * Formats *action beats* in softer italics (Normal 400), "spoken dialogue" (straight or curly quotes)
+ * in crisp SemiBold (600), and plain unformatted text in heavier Black (900) weight using the same [dialogueColor].
+ * Uses [FontFamily.SansSerif] so all three font weights render with distinct native strokes on Android.
  * Parses line-by-line so an unclosed delimiter never scrambles subsequent paragraphs.
  */
 @Composable
@@ -378,6 +452,7 @@ fun RoleplayFormattedText(
                 Text(
                     text = annotated,
                     style = MaterialTheme.typography.bodyLarge.copy(
+                        fontFamily = FontFamily.SansSerif,
                         color = actionColor,
                         lineHeight = 23.sp,
                         shadow = textShadow,
@@ -393,12 +468,14 @@ private fun AnnotatedString.Builder.appendQuotedDialogueSegment(
     dialogueColor: Color,
 ) {
     val plainDialogueStyle = SpanStyle(
-        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
         fontStyle = FontStyle.Normal,
         color = dialogueColor,
     )
     val italicDialogueStyle = SpanStyle(
-        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
         fontStyle = FontStyle.Italic,
         color = dialogueColor,
     )
@@ -432,6 +509,12 @@ private fun buildRoleplayAnnotatedLine(
     plainAndActionColor: Color,
     dialogueColor: Color,
 ) = buildAnnotatedString {
+    val plainStyle = SpanStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Black,
+        fontStyle = FontStyle.Normal,
+        color = dialogueColor,
+    )
     var i = 0
     val n = line.length
     while (i < n) {
@@ -443,6 +526,7 @@ private fun buildRoleplayAnnotatedLine(
                     val inner = line.substring(i + 1, end)
                     withStyle(
                         SpanStyle(
+                            fontFamily = FontFamily.SansSerif,
                             fontStyle = FontStyle.Italic,
                             fontWeight = FontWeight.Normal,
                             color = plainAndActionColor,
@@ -452,7 +536,7 @@ private fun buildRoleplayAnnotatedLine(
                     }
                     i = end + 1
                 } else {
-                    withStyle(SpanStyle(color = plainAndActionColor)) { append(ch) }
+                    withStyle(plainStyle) { append(ch) }
                     i++
                 }
             }
@@ -469,16 +553,14 @@ private fun buildRoleplayAnnotatedLine(
                 }
             }
             else -> {
-                withStyle(
-                    SpanStyle(
-                        fontWeight = FontWeight.Normal,
-                        fontStyle = FontStyle.Normal,
-                        color = plainAndActionColor,
-                    )
-                ) {
-                    append(ch)
+                var end = i + 1
+                while (end < n && line[end] != '*' && line[end] != '"' && line[end] != '\u201C') {
+                    end++
                 }
-                i++
+                withStyle(plainStyle) {
+                    append(line.substring(i, end))
+                }
+                i = end
             }
         }
     }

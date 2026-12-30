@@ -105,9 +105,11 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.ui.platform.LocalContext
 import com.example.data.StudioMode
 import com.example.ui.components.RenameStudioSessionDialog
@@ -138,6 +140,7 @@ fun StudioBuilderPane(
     studioMode: StudioMode,
     onSelectStudioMode: (StudioMode) -> Unit,
     onSendMessage: (String) -> Unit,
+    onRetryMessage: (String, String, StudioMode?) -> Unit,
     onStopSending: () -> Unit,
     onApplyProposal: (String, StudioDiffProposal) -> Unit,
     onDeclineProposal: (String) -> Unit,
@@ -295,6 +298,8 @@ fun StudioBuilderPane(
                                     val starters = listOf(
                                         "Audit my bot" to "Audit my current character draft and worldbook. Point out weak spots, consistency gaps, trigger issues, and your top 3 suggestions without editing yet.",
                                         "Convert notes" to "I'm about to paste raw character notes. Ask me to paste them, then convert them faithfully into LoreChat's two-paragraph description, intro, welcome message, and worldbook entries.",
+                                        "Set must-do rules" to "Draft clear Must-Do Rules telling this bot what it MUST ALWAYS do during roleplay (e.g., always use matching rosters, factions, or exact worldbook facts).",
+                                        "Set limitations" to "Draft clear behavioral limitations telling this character what NOT to do during roleplay.",
                                         "Design lorebook" to "Propose a smart interconnected set of worldbook entries for this character, using whole-word matching and sticky-until-next-keyword triggers where appropriate.",
                                         "Sharpen dialogue" to "Write vivid example dialogue pairs (User/Bot) that nail this character's voice, subtext, and emotional duality.",
                                     )
@@ -314,7 +319,12 @@ fun StudioBuilderPane(
 
                 items(turns, key = { it.id }) { turn ->
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = tween(260, easing = FastOutSlowInEasing),
+                                fadeOutSpec = tween(180),
+                            ),
                         horizontalAlignment = if (turn.isUser) Alignment.End else Alignment.Start,
                     ) {
                         if (turn.isUser) {
@@ -387,10 +397,18 @@ fun StudioBuilderPane(
                             }
                         } else {
                             var showCompletedSteps by remember(turn.id) { mutableStateOf(false) }
+                            val isErrTurn = turn.isError
+                            val errorColor = MaterialTheme.colorScheme.error
+                            val cardBorderColor = if (isErrTurn) errorColor.copy(alpha = 0.48f) else extra.cardBorder
+                            val cardBgColor = if (isErrTurn) {
+                                errorColor.copy(alpha = if (extra.isDark) 0.12f else 0.07f)
+                            } else {
+                                glassSurfaceColor
+                            }
                             Surface(
                                 shape = RoundedCornerShape(22.dp),
-                                color = glassSurfaceColor,
-                                border = BorderStroke(1.dp, extra.cardBorder),
+                                color = cardBgColor,
+                                border = BorderStroke(1.dp, cardBorderColor),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(
@@ -403,25 +421,25 @@ fun StudioBuilderPane(
                                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                                     ) {
                                         Icon(
-                                            Icons.Rounded.TrackChanges,
-                                            null,
-                                            tint = extra.accent,
+                                            if (isErrTurn) Icons.Rounded.ErrorOutline else Icons.Rounded.TrackChanges,
+                                            contentDescription = if (isErrTurn) "Error" else null,
+                                            tint = if (isErrTurn) errorColor else extra.accent,
                                             modifier = Modifier.size(17.dp),
                                         )
                                         Text(
-                                            text = "LoreChat Agent",
+                                            text = if (isErrTurn) "Studio Error" else "LoreChat Agent",
                                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                            color = extra.accent,
+                                            color = if (isErrTurn) errorColor else extra.accent,
                                         )
                                         if (turn.modeLabel.isNotBlank()) {
                                             Surface(
                                                 shape = RoundedCornerShape(999.dp),
-                                                color = extra.accent.copy(alpha = 0.14f),
+                                                color = (if (isErrTurn) errorColor else extra.accent).copy(alpha = 0.14f),
                                             ) {
                                                 Text(
                                                     text = turn.modeLabel,
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = extra.accent,
+                                                    color = if (isErrTurn) errorColor else extra.accent,
                                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                                 )
                                             }
@@ -506,6 +524,81 @@ fun StudioBuilderPane(
                                         )
                                     }
 
+                                    if (isErrTurn && turn.retryPrompt.isNotBlank()) {
+                                        val offerFast = !turn.modeLabel.equals(StudioMode.FAST.label, ignoreCase = true)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (isSending) extra.cardBorder else extra.accent,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .testTag("studio_retry_button")
+                                                    .clickable(enabled = !isSending) {
+                                                        onRetryMessage(turn.id, turn.retryPrompt, null)
+                                                    },
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.Center,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Refresh,
+                                                        contentDescription = "Retry prompt",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Retry",
+                                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = Color.White,
+                                                    )
+                                                }
+                                            }
+                                            if (offerFast) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isSending) 0.04f else 0.09f),
+                                                    border = BorderStroke(1.dp, extra.accent.copy(alpha = if (isSending) 0.18f else 0.45f)),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .testTag("studio_retry_fast_button")
+                                                        .clickable(enabled = !isSending) {
+                                                            onRetryMessage(turn.id, turn.retryPrompt, StudioMode.FAST)
+                                                        },
+                                                ) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.Center,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Bolt,
+                                                            contentDescription = "Retry in Fast mode",
+                                                            tint = extra.accent.copy(alpha = if (isSending) 0.45f else 1f),
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(
+                                                            text = "Try Fast",
+                                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                            color = extra.accent.copy(alpha = if (isSending) 0.45f else 1f),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if (turn.analysisNotes.isNotEmpty()) {
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
@@ -578,6 +671,8 @@ fun StudioBuilderPane(
                                                             p.gender?.let { appendLine("Gender: $it\n") }
                                                             p.intro?.let { appendLine("Intro:\n$it\n") }
                                                             p.description?.let { appendLine("Description:\n$it\n") }
+                                                            p.directives?.let { appendLine("Must-Do Rules:\n$it\n") }
+                                                            p.limitations?.let { appendLine("Limitations:\n$it\n") }
                                                             p.welcomeMessage?.let { appendLine("Welcome Message:\n$it\n") }
                                                             p.exampleDialogue?.let { appendLine("Example Dialogue:\n$it\n") }
                                                             p.tags?.let { appendLine("Tags: ${it.joinToString(", ")}\n") }
@@ -615,6 +710,18 @@ fun StudioBuilderPane(
                                                     }
                                                     p.description?.let { txt ->
                                                         appendLine("+ Description:")
+                                                        txt.lines().filter { it.isNotBlank() }.take(2).forEach {
+                                                            appendLine("  ${it.take(90)}")
+                                                        }
+                                                    }
+                                                    p.directives?.let { txt ->
+                                                        appendLine("+ Must-Do Rules:")
+                                                        txt.lines().filter { it.isNotBlank() }.take(2).forEach {
+                                                            appendLine("  ${it.take(90)}")
+                                                        }
+                                                    }
+                                                    p.limitations?.let { txt ->
+                                                        appendLine("+ Limitations:")
                                                         txt.lines().filter { it.isNotBlank() }.take(2).forEach {
                                                             appendLine("  ${it.take(90)}")
                                                         }
@@ -766,6 +873,10 @@ fun StudioBuilderPane(
                             progress = studioProgress,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(240, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(160),
+                                )
                                 .testTag("studio_live_progress"),
                         )
                     }

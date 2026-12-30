@@ -5,23 +5,39 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,7 +49,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -43,6 +65,7 @@ import com.example.ai.configureAppCheck
 import com.example.auth.signOut
 import com.example.data.AppearancePrefs
 import com.example.data.AppearanceSettings
+import com.example.data.FirestoreProvider
 import com.example.data.LoreChatRepository
 import com.example.data.UiState
 import com.example.ui.components.AppearanceSheet
@@ -142,7 +165,7 @@ private fun AuthenticatedLoreChat(
                     userId = user.uid,
                     userDisplayName = user.displayName ?: user.email?.substringBefore("@") ?: "Creator",
                     userPhotoUrl = user.photoUrl?.toString(),
-                    repository = LoreChatRepository(context.applicationContext),
+                    repository = LoreChatRepository(FirestoreProvider.getInstance(context)),
                     aiService = LoreChatAiService(),
                     appearancePrefs = appearancePrefs,
                 )
@@ -168,14 +191,22 @@ private fun AuthenticatedLoreChat(
     val foldersState by vm.foldersState.collectAsStateWithLifecycle()
     val activeMessagesState by vm.activeMessagesState.collectAsStateWithLifecycle()
     val streamingState by vm.streamingState.collectAsStateWithLifecycle()
+    val failedReplyByChat by vm.failedReplyByChat.collectAsStateWithLifecycle()
+    val welcomeInFlightChatIds by vm.welcomeInFlightChatIds.collectAsStateWithLifecycle()
+    val optimisticSessionsById by vm.optimisticSessionsById.collectAsStateWithLifecycle()
+    val recentlySavedCharactersById by vm.recentlySavedCharactersById.collectAsStateWithLifecycle()
     val activeWorldbook by vm.activeChatWorldbook.collectAsStateWithLifecycle()
     val activeWorldbookCharIds by vm.activeChatWorldbookCharIds.collectAsStateWithLifecycle()
+    val snoozedWorldbookByChat by vm.snoozedWorldbookEntryIdsByChat.collectAsStateWithLifecycle()
+    val activeStickyWorldbookByChat by vm.activeStickyWorldbookEntryIdsByChat.collectAsStateWithLifecycle()
 
     val draft by vm.draft.collectAsStateWithLifecycle()
     val quickDefinition by vm.quickDefinition.collectAsStateWithLifecycle()
     val isQuickGenerating by vm.isQuickGenerating.collectAsStateWithLifecycle()
     val studioFieldLoading by vm.studioFieldLoading.collectAsStateWithLifecycle()
     val isSavingCharacter by vm.isSavingCharacter.collectAsStateWithLifecycle()
+    val saveStep by vm.saveStep.collectAsStateWithLifecycle()
+    val saveCharacterError by vm.saveCharacterError.collectAsStateWithLifecycle()
     val studioTurns by vm.studioTurns.collectAsStateWithLifecycle()
     val studioSessions by vm.studioSessions.collectAsStateWithLifecycle()
     val activeStudioSessionKey by vm.activeStudioSessionKey.collectAsStateWithLifecycle()
@@ -190,16 +221,44 @@ private fun AuthenticatedLoreChat(
     val isSummarizing by vm.isSummarizing.collectAsStateWithLifecycle()
     val isExtractingLore by vm.isExtractingLore.collectAsStateWithLifecycle()
     val pendingExtractedLore by vm.pendingExtractedLore.collectAsStateWithLifecycle()
+    val globalError by vm.globalError.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                vm.flushStudioSession()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(Unit) {
         vm.toast.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+            val isErrorLike = msg.contains("error", ignoreCase = true) ||
+                msg.contains("failed", ignoreCase = true) ||
+                msg.contains("timed out", ignoreCase = true) ||
+                msg.contains("couldn't", ignoreCase = true) ||
+                msg.contains("could not", ignoreCase = true) ||
+                msg.contains("permission", ignoreCase = true) ||
+                msg.contains("missing", ignoreCase = true)
+            snackbarHostState.showSnackbar(
+                message = msg,
+                withDismissAction = isErrorLike,
+                duration = if (isErrorLike) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
         }
     }
 
     val allChats = (chatsState as? UiState.Success)?.data.orEmpty()
-    val activeSession = activeChatId?.let { id -> allChats.firstOrNull { it.id == id } }
-    val allChars = ((myCharactersState as? UiState.Success)?.data.orEmpty() +
+    val activeSession = activeChatId?.let { id ->
+        allChats.firstOrNull { it.id == id } ?: optimisticSessionsById[id]
+    }
+    val allChars = (recentlySavedCharactersById.values +
+        (myCharactersState as? UiState.Success)?.data.orEmpty() +
         (communityState as? UiState.Success)?.data.orEmpty()).distinctBy { it.id }
     val personas = (personasState as? UiState.Success)?.data.orEmpty()
     val favoriteIds = (favoritesState as? UiState.Success)?.data ?: emptySet()
@@ -220,11 +279,12 @@ private fun AuthenticatedLoreChat(
             targetState = topRoute,
             transitionSpec = {
                 when {
-                    targetState == "main" -> (fadeIn(tween(220)) + slideInHorizontally(tween(240)) { -it / 10 }) togetherWith
+                    targetState == "main" -> (fadeIn(tween(240, easing = FastOutSlowInEasing)) + slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 10 }) togetherWith
                         (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { it / 8 })
                     targetState == "create" || targetState == "group_builder" ->
-                        (fadeIn(tween(220)) + slideInVertically(tween(260)) { it / 12 }) togetherWith fadeOut(tween(180))
-                    else -> (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { it / 10 }) togetherWith
+                        (fadeIn(tween(260, easing = FastOutSlowInEasing)) + scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.96f) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 14 }) togetherWith
+                            (fadeOut(tween(180)) + scaleOut(tween(200), targetScale = 0.98f))
+                    else -> (fadeIn(tween(250, easing = FastOutSlowInEasing)) + scaleIn(tween(250, easing = FastOutSlowInEasing), initialScale = 0.97f) + slideInHorizontally(tween(270, easing = FastOutSlowInEasing)) { it / 10 }) togetherWith
                         (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { -it / 12 })
                 }
             },
@@ -252,6 +312,9 @@ private fun AuthenticatedLoreChat(
                         isQuickGenerating = isQuickGenerating,
                         studioFieldLoading = studioFieldLoading,
                         isSaving = isSavingCharacter,
+                        saveStep = saveStep,
+                        saveError = saveCharacterError,
+                        onDismissSaveError = vm::clearSaveCharacterError,
                         studioTurns = studioTurns,
                         myBots = (myCharactersState as? UiState.Success)?.data.orEmpty(),
                         studioSessions = studioSessions,
@@ -270,6 +333,7 @@ private fun AuthenticatedLoreChat(
                         onAskStudioField = vm::askStudioForField,
                         onAskStudioWorldbook = vm::askStudioForWorldbookEntry,
                         onSendStudioMessage = vm::sendStudioMessage,
+                        onRetryStudioMessage = vm::retryStudioMessage,
                         onStopStudioSending = { vm.stopStudioGeneration() },
                         onApplyProposal = vm::applyStudioProposal,
                         onDeclineProposal = vm::declineStudioProposal,
@@ -324,6 +388,9 @@ private fun AuthenticatedLoreChat(
                         onSelectPersona = { pId -> vm.updateChatPersona(activeSession.id, pId) },
                         onSaveAdvanced = { temp, depth, instr -> vm.updateChatAdvancedSettings(activeSession.id, temp, depth, instr) },
                         onToggleWorldbookEntry = { entryId, enabled -> vm.toggleWorldbookForChat(activeSession, entryId, enabled) },
+                        onSnoozeWorldbookEntry = { entryId -> vm.snoozeWorldbookUntilNextKeyword(activeSession, entryId) },
+                        activeStickyWorldbookEntryIds = activeStickyWorldbookByChat[activeSession.id].orEmpty(),
+                        snoozedWorldbookEntryIds = snoozedWorldbookByChat[activeSession.id].orEmpty(),
                         onEditWorldbook = vm::startEditWorldbook,
                         onUpdateSceneCard = { loc, time, mood -> vm.updateSceneCard(activeSession.id, loc, time, mood) },
                         onUpdatePinnedMemories = { mems -> vm.updatePinnedMemories(activeSession.id, mems) },
@@ -377,6 +444,9 @@ private fun AuthenticatedLoreChat(
                         onDeleteChat = { vm.deleteChat(activeSession.id) },
                         onDeleteMessage = { msgId -> vm.deleteMessage(activeSession.id, msgId) },
                         onCopiedToast = { vm.emitToast("Copied to clipboard") },
+                        failedReplyMessage = failedReplyByChat[activeSession.id],
+                        isWelcomeInFlight = activeSession.id in welcomeInFlightChatIds,
+                        onRetryReply = { vm.retryFailedReply(activeSession) },
                     )
                 }
                 else -> {
@@ -389,7 +459,8 @@ private fun AuthenticatedLoreChat(
                             AnimatedContent(
                                 targetState = activeTab,
                                 transitionSpec = {
-                                    fadeIn(tween(220)) togetherWith fadeOut(tween(160))
+                                    (fadeIn(tween(260, easing = FastOutSlowInEasing)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 28 }) togetherWith
+                                        fadeOut(tween(170))
                                 },
                                 label = "main_tabs_transition",
                             ) { tab ->
@@ -422,6 +493,7 @@ private fun AuthenticatedLoreChat(
                                     LoreTab.PERSONAS -> PersonasScreen(
                                         personasState = personasState,
                                         onSavePersona = vm::savePersona,
+                                        onDisableDefaultPersona = vm::disableDefaultPersona,
                                         onDeletePersona = vm::deletePersona,
                                         modifier = Modifier.fillMaxSize(),
                                     )
@@ -478,6 +550,51 @@ private fun AuthenticatedLoreChat(
             onToggleDark = vm::setDarkTheme,
             onSelectAccent = vm::setAccentColor,
             onDismiss = { vm.setShowAppearanceSheet(false) },
+        )
+    }
+
+    globalError?.let { errMsg ->
+        AlertDialog(
+            onDismissRequest = vm::dismissGlobalError,
+            containerColor = MaterialTheme.colorScheme.surface,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Error",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = {
+                Text(
+                    text = "Something went wrong",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = errMsg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = vm::dismissGlobalError,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("dismiss_global_error_button"),
+                ) {
+                    Text("Dismiss", fontWeight = FontWeight.SemiBold)
+                }
+            },
         )
     }
 }

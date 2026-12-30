@@ -2,9 +2,12 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -33,6 +36,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -73,6 +78,9 @@ fun CreateBotScreen(
     isQuickGenerating: Boolean,
     studioFieldLoading: String?,
     isSaving: Boolean,
+    saveStep: String? = null,
+    saveError: String?,
+    onDismissSaveError: () -> Unit,
     studioTurns: List<StudioTurn>,
     myBots: List<CharacterCard>,
     studioSessions: List<StudioSession>,
@@ -91,6 +99,7 @@ fun CreateBotScreen(
     onAskStudioField: (String, String) -> Unit,
     onAskStudioWorldbook: (String, (WorldbookDraft) -> Unit) -> Unit,
     onSendStudioMessage: (String) -> Unit,
+    onRetryStudioMessage: (String, String, StudioMode?) -> Unit,
     onStopStudioSending: () -> Unit,
     onApplyProposal: (String, StudioDiffProposal) -> Unit,
     onDeclineProposal: (String) -> Unit,
@@ -221,6 +230,98 @@ fun CreateBotScreen(
                     }
                 }
 
+                AnimatedVisibility(
+                    visible = isSaving && !saveStep.isNullOrBlank(),
+                    enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(140)),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = extra.accent.copy(alpha = if (extra.isDark) 0.18f else 0.12f),
+                        border = BorderStroke(1.dp, extra.accent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .testTag("create_save_step_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = extra.accent,
+                            )
+                            Text(
+                                text = "Saving: ${saveStep.orEmpty()}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = !saveError.isNullOrBlank(),
+                    enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+                    exit = fadeOut(tween(150)) + shrinkVertically(tween(150)),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = extra.danger.copy(alpha = if (extra.isDark) 0.22f else 0.14f),
+                        border = BorderStroke(1.dp, extra.danger.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .testTag("create_save_error_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = "Save error",
+                                tint = extra.danger,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Couldn't save bot",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = extra.danger,
+                                )
+                                Text(
+                                    text = saveError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            IconButton(
+                                onClick = onDismissSaveError,
+                                modifier = Modifier.testTag("dismiss_create_save_error_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = extra.textSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
                 val paneKey = when (activeTab) {
                     CreateModeTab.STUDIO -> 0
                     CreateModeTab.QUICK, CreateModeTab.EDITOR -> 1
@@ -248,6 +349,7 @@ fun CreateBotScreen(
                             studioMode = studioMode,
                             onSelectStudioMode = onSelectStudioMode,
                             onSendMessage = onSendStudioMessage,
+                            onRetryMessage = onRetryStudioMessage,
                             onStopSending = onStopStudioSending,
                             onApplyProposal = onApplyProposal,
                             onDeclineProposal = onDeclineProposal,

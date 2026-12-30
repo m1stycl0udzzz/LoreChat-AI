@@ -33,9 +33,12 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PauseCircleOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,11 +80,14 @@ fun WorldbookViewerSheet(
     worldbookCharacterIds: Map<String, String>,
     disabledEntryIds: Set<String>,
     activePersistentEntryIds: Set<String> = emptySet(),
+    activeStickyEntryIds: Set<String> = emptySet(),
+    snoozedEntryIds: Set<String> = emptySet(),
     currentUserId: String,
     initialFocusEntryId: String? = null,
     onDismiss: () -> Unit,
     onCopied: () -> Unit,
     onToggleEntryForChat: (entryId: String, enabled: Boolean) -> Unit,
+    onSnoozeUntilNextKeyword: (entryId: String) -> Unit = {},
     onEditOwnerWorldbook: (CharacterCard) -> Unit,
 ) {
     val extra = LocalLoreColors.current
@@ -313,17 +319,22 @@ fun WorldbookViewerSheet(
                         val isExpanded = expandedMap[entry.id] == true || searchQuery.isNotBlank()
                         val ownerChar = ownerCharacterFor(entry)
                         val isEnabledInChat = entry.enabled && entry.id !in disabledEntryIds
-                        val isLockedActive = isEnabledInChat && entry.id in activePersistentEntryIds
+                        val isSnoozed = isEnabledInChat && entry.id in snoozedEntryIds
+                        val isLockedActive = isEnabledInChat && !isSnoozed && entry.id in activePersistentEntryIds
+                        val isStickyActive = isEnabledInChat && !isSnoozed && !isLockedActive && entry.id in activeStickyEntryIds
                         WorldbookViewerEntryCard(
                             entry = entry,
                             ownerCharacterName = if (isGroup) ownerChar?.name else null,
                             isEnabledInChat = isEnabledInChat,
+                            isSnoozed = isSnoozed,
                             isLockedActive = isLockedActive,
+                            isStickyActive = isStickyActive,
                             isGloballyDisabled = !entry.enabled,
                             canToggleForChat = entry.enabled && entry.id.isNotBlank(),
                             expanded = isExpanded,
                             onToggleExpand = { expandedMap[entry.id] = !(expandedMap[entry.id] ?: false) },
                             onToggleForChat = { enabled -> onToggleEntryForChat(entry.id, enabled) },
+                            onSnoozeUntilNextKeyword = { onSnoozeUntilNextKeyword(entry.id) },
                             onCopy = {
                                 val textToCopy = buildString {
                                     append(entry.title.ifBlank { "Worldbook Entry" })
@@ -412,12 +423,15 @@ private fun WorldbookViewerEntryCard(
     entry: WorldbookEntry,
     ownerCharacterName: String?,
     isEnabledInChat: Boolean,
+    isSnoozed: Boolean,
     isLockedActive: Boolean,
+    isStickyActive: Boolean,
     isGloballyDisabled: Boolean,
     canToggleForChat: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onToggleForChat: (Boolean) -> Unit,
+    onSnoozeUntilNextKeyword: () -> Unit,
     onCopy: () -> Unit,
 ) {
     val extra = LocalLoreColors.current
@@ -467,8 +481,12 @@ private fun WorldbookViewerEntryCard(
                             ViewerMetaPill(text = "Disabled by owner", isMuted = true)
                         } else if (!isEnabledInChat) {
                             ViewerMetaPill(text = "Off in this chat", isMuted = true)
+                        } else if (isSnoozed) {
+                            ViewerMetaPill(text = "Paused until keyword", isMuted = true)
                         } else if (isLockedActive) {
                             ViewerMetaPill(text = "Active (locked)", highlight = true)
+                        } else if (isStickyActive) {
+                            ViewerMetaPill(text = "Active (sticky)", highlight = true)
                         }
                     }
                     if (!ownerCharacterName.isNullOrBlank()) {
@@ -562,6 +580,46 @@ private fun WorldbookViewerEntryCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = extra.textSecondary,
                 )
+            }
+
+            if (canToggleForChat && isEnabledInChat && !entry.everyTurn && entry.keywords.isNotEmpty()) {
+                if (isSnoozed) {
+                    Text(
+                        text = "Disabled for now — will automatically turn back on the next time a keyword is mentioned.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = extra.textSecondary,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                } else {
+                    OutlinedButton(
+                        onClick = onSnoozeUntilNextKeyword,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isLockedActive || isStickyActive) extra.accent.copy(alpha = 0.6f) else extra.cardBorder,
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = if (isLockedActive || isStickyActive) extra.accent else MaterialTheme.colorScheme.onSurface,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(end = 6.dp)
+                            .testTag("worldbook_viewer_snooze_${entry.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PauseCircleOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            text = if (isLockedActive || isStickyActive) "Disable until next keyword" else "Mute until next keyword",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
             }
         }
     }

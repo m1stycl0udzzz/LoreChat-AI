@@ -34,6 +34,7 @@ class ExampleRobolectricTest {
       gender = "FEMALE",
       intro = "Rain falls over the alley.",
       description = "Tall with silver hair.\n\nCalm and observant.",
+      limitations = "Never speak or act for {{user}}.",
       tags = listOf("Mystery", "Stoic"),
       worldbook = listOf(
         WorldbookDraft(
@@ -54,6 +55,7 @@ class ExampleRobolectricTest {
         proposal = StudioDiffProposal(
           summary = "Update intro",
           intro = "Thunder rolls above the alley.",
+          limitations = "Never break character or rush intimacy.",
           worldbookEntries = draft.worldbook,
           worldbookReplacesTitles = listOf("Clocktower"),
           applied = true,
@@ -67,12 +69,14 @@ class ExampleRobolectricTest {
     val decodedDraft = StudioSessionCodec.decodeDraft(StudioSessionCodec.encodeDraft(draft))
     val decodedTurns = StudioSessionCodec.decodeTurns(StudioSessionCodec.encodeTurns(turns))
     assertEquals("Mira", decodedDraft.name)
+    assertEquals("Never speak or act for {{user}}.", decodedDraft.limitations)
     assertEquals(1, decodedDraft.worldbook.size)
     assertEquals(STICKY_UNTIL_REPLACED, decodedDraft.worldbook.first().stickyTurns)
     assertEquals(2, decodedTurns.size)
     assertEquals("She feels grounded and intriguing.", decodedTurns[1].text)
     assertEquals(true, decodedTurns[1].proposal?.applied)
     assertEquals("Thunder rolls above the alley.", decodedTurns[1].proposal?.intro)
+    assertEquals("Never break character or rush intimacy.", decodedTurns[1].proposal?.limitations)
     assertEquals(listOf("Clocktower"), decodedTurns[1].proposal?.worldbookReplacesTitles)
     assertEquals(2, decodedTurns[1].thinkingSteps.size)
     assertEquals(listOf("Strong visual contrast", "Good trigger keyword coverage"), decodedTurns[1].analysisNotes)

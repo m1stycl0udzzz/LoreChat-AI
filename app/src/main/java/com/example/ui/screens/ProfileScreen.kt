@@ -42,6 +42,9 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.SatelliteAlt
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,6 +118,7 @@ fun ProfileScreen(
     val extra = LocalLoreColors.current
     val context = LocalContext.current
     var showEditProfile by remember { mutableStateOf(false) }
+    var deleteBotConfirm by remember { mutableStateOf<CharacterCard?>(null) }
 
     val profile = (profileState as? UiState.Success)?.data
     val myBots = (myCharactersState as? UiState.Success)?.data.orEmpty()
@@ -301,6 +306,48 @@ fun ProfileScreen(
             }
         }
 
+        // Profile / Personas Load Errors
+        if (profileState is UiState.Error) {
+            item(key = "profile_error") {
+                CosmicCard(
+                    cornerRadius = 16.dp,
+                    borderColor = extra.danger.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("profile_error_card"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Warning, "Profile error", tint = extra.danger, modifier = Modifier.size(18.dp))
+                        Text(profileState.message, style = MaterialTheme.typography.bodySmall, color = extra.danger)
+                    }
+                }
+            }
+        }
+        if (personasState is UiState.Error) {
+            item(key = "profile_personas_error") {
+                CosmicCard(
+                    cornerRadius = 16.dp,
+                    borderColor = extra.danger.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("profile_personas_error_card"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Warning, "Personas error", tint = extra.danger, modifier = Modifier.size(18.dp))
+                        Text(personasState.message, style = MaterialTheme.typography.bodySmall, color = extra.danger)
+                    }
+                }
+            }
+        }
+
         // Stats Row
         item {
             Row(
@@ -419,29 +466,66 @@ fun ProfileScreen(
             }
         }
 
-        if (myBots.isEmpty()) {
-            item {
-                CosmicCard(
-                    cornerRadius = 20.dp,
-                    onClick = onOpenCreate,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+        when (myCharactersState) {
+            is UiState.Loading -> {
+                item {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 26.dp, horizontal = 18.dp),
+                            .padding(vertical = 24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "Tap Create to build your first character.",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = extra.textSecondary,
-                        )
+                        CircularProgressIndicator(color = extra.accent, modifier = Modifier.size(28.dp))
                     }
                 }
             }
-        } else {
-            items(myBots, key = { it.id }) { bot ->
+            is UiState.Error -> {
+                item {
+                    CosmicCard(
+                        cornerRadius = 20.dp,
+                        borderColor = extra.danger.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_bots_error_card"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(Icons.Rounded.Warning, "My bots error", tint = extra.danger, modifier = Modifier.size(20.dp))
+                            Text(
+                                text = myCharactersState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = extra.danger,
+                            )
+                        }
+                    }
+                }
+            }
+            is UiState.Success -> if (myBots.isEmpty()) {
+                item {
+                    CosmicCard(
+                        cornerRadius = 20.dp,
+                        onClick = onOpenCreate,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 26.dp, horizontal = 18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Tap Create to build your first character.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = extra.textSecondary,
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(myBots, key = { it.id }) { bot ->
                 var showMenu by remember(bot.id) { mutableStateOf(false) }
                 CosmicCard(
                     cornerRadius = 18.dp,
@@ -515,7 +599,7 @@ fun ProfileScreen(
                                     text = { Text("Delete", color = extra.danger) },
                                     onClick = {
                                         showMenu = false
-                                        onDeleteBot(bot.id)
+                                        deleteBotConfirm = bot
                                     },
                                 )
                             }
@@ -523,7 +607,36 @@ fun ProfileScreen(
                     }
                 }
             }
+            }
         }
+    }
+
+    deleteBotConfirm?.let { botToDelete ->
+        AlertDialog(
+            onDismissRequest = { deleteBotConfirm = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            icon = { Icon(Icons.Rounded.Warning, null, tint = extra.danger) },
+            title = { Text("Delete ${botToDelete.name}?") },
+            text = {
+                Text("This permanently deletes this bot, its worldbook entries, and its solo chats. This cannot be undone.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteBotConfirm = null
+                        onDeleteBot(botToDelete.id)
+                    },
+                    modifier = Modifier.testTag("profile_confirm_delete_bot"),
+                ) {
+                    Text("Delete", color = extra.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteBotConfirm = null }) {
+                    Text("Cancel", color = extra.textSecondary)
+                }
+            },
+        )
     }
 
     if (showEditProfile) {

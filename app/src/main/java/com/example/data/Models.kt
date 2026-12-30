@@ -240,6 +240,8 @@ data class CharacterCard(
     val gender: String = "",
     val intro: String = "",
     val description: String = "",
+    val directives: String = "",
+    val limitations: String = "",
     val exampleDialogue: String = "",
     val welcomeMessage: String = "",
     val tags: List<String> = emptyList(),
@@ -420,6 +422,8 @@ data class CharacterDraft(
     val gender: String = "",
     val intro: String = "",
     val description: String = "",
+    val directives: String = "",
+    val limitations: String = "",
     val exampleDialogue: String = "",
     val welcomeMessage: String = "",
     val tags: List<String> = emptyList(),
@@ -443,7 +447,7 @@ enum class StudioMode(
     FAST(
         key = "FAST",
         label = "Fast",
-        subtitle = "Instant Q&A & quick edits",
+        subtitle = "Ultra-fast Q&A & quick edits",
         badge = "Quick",
         geminiModel = "gemini-3.5-flash-lite",
         thinkingLevelName = "MINIMAL",
@@ -480,6 +484,8 @@ data class StudioDiffProposal(
     val gender: String? = null,
     val intro: String? = null,
     val description: String? = null,
+    val directives: String? = null,
+    val limitations: String? = null,
     val exampleDialogue: String? = null,
     val welcomeMessage: String? = null,
     val tags: List<String>? = null,
@@ -500,6 +506,8 @@ data class StudioTurn(
     val thinkingSteps: List<String> = emptyList(),
     val analysisNotes: List<String> = emptyList(),
     val modeLabel: String = "",
+    val isError: Boolean = false,
+    val retryPrompt: String = "",
 )
 
 data class StudioProgressStep(
@@ -575,7 +583,7 @@ fun formatExampleConversations(pairs: List<ExampleConversationPair>): String {
                 }
             }
         }
-        .take(3500)
+        .take(10000)
 }
 
 data class BotRelationship(
@@ -648,12 +656,12 @@ fun String.autoCapitalizeName(): String {
 }
 
 const val MAX_WORLDBOOK_ENTRIES = 50
-const val MAX_WORLDBOOK_ENTRY_CHARS = 8000
+const val MAX_WORLDBOOK_ENTRY_CHARS = 15000
 const val MAX_WORLDBOOK_KEYWORDS = 100
 const val STICKY_UNTIL_REPLACED = 11
 const val STICKY_UNTIL_MANUAL = 12
 const val MAX_PINNED_MEMORIES = 20
-const val MAX_PINNED_MEMORY_CHARS = 1000
+const val MAX_PINNED_MEMORY_CHARS = 3000
 const val MAX_GROUP_BOTS = 9
 
 fun formatMessageAsPinnedMemory(

@@ -1,5 +1,15 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +41,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +70,7 @@ import com.example.data.CHARACTER_TAGS
 import com.example.data.CharacterCard
 import com.example.data.UiState
 import com.example.ui.components.CosmicCard
+import com.example.ui.components.FadeInEntrance
 import com.example.ui.components.GlowPillButton
 import com.example.ui.components.OutlinePillChip
 import com.example.ui.components.PortraitArt
@@ -239,14 +251,21 @@ fun DiscoverScreen(
                         color = if (isSelected) MaterialTheme.colorScheme.onSurface else extra.textSecondary,
                     )
                     Spacer(Modifier.height(6.dp))
+                    val indicatorColor by animateColorAsState(
+                        targetValue = if (isSelected) extra.accent else Color.Transparent,
+                        animationSpec = tween(220),
+                        label = "cat_indicator_color",
+                    )
+                    val indicatorWidth by animateDpAsState(
+                        targetValue = if (isSelected) 28.dp else 8.dp,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+                        label = "cat_indicator_width",
+                    )
                     Box(
                         modifier = Modifier
-                            .width(26.dp)
+                            .width(indicatorWidth)
                             .height(2.5.dp)
-                            .background(
-                                if (isSelected) extra.accent else Color.Transparent,
-                                RoundedCornerShape(2.dp),
-                            )
+                            .background(indicatorColor, RoundedCornerShape(2.dp))
                     )
                 }
             }
@@ -254,74 +273,153 @@ fun DiscoverScreen(
 
         Spacer(Modifier.height(6.dp))
 
-        when {
-            communityState is UiState.Loading -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = extra.accent)
-                }
-            }
-            communityState is UiState.Error -> {
-                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        val secondaryErrors = buildList {
+            if (myCharactersState is UiState.Error) add(myCharactersState.message)
+            if (favoritesState is UiState.Error) add(favoritesState.message)
+        }
+        if (secondaryErrors.isNotEmpty() && communityState !is UiState.Error) {
+            CosmicCard(
+                cornerRadius = 16.dp,
+                borderColor = extra.danger.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("discover_secondary_error_card"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = "Error",
+                        tint = extra.danger,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Text(
-                        text = communityState.message,
+                        text = secondaryErrors.joinToString("\n"),
+                        style = MaterialTheme.typography.bodySmall,
                         color = extra.danger,
-                        textAlign = TextAlign.Center,
                     )
                 }
             }
-            filtered.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = if (showFavoritesOnly) "No Favorites Yet" else "No Characters Found",
-                            style = MaterialTheme.typography.headlineSmall,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = if (showFavoritesOnly) {
-                                "Tap the star on any character card to bookmark it for solo chats and group adventures."
-                            } else {
-                                "No public characters yet. Create your first AI character with custom personas and worldbooks."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = extra.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(22.dp))
-                        if (!showFavoritesOnly) {
-                            GlowPillButton(
-                                text = "Create Character",
-                                modifier = Modifier.testTag("discover_create_character_button"),
-                                onClick = onCreateBot,
-                            )
+        }
+
+        val viewModeKey = when {
+            communityState is UiState.Loading -> "loading"
+            communityState is UiState.Error -> "error"
+            filtered.isEmpty() -> "empty_$showFavoritesOnly"
+            else -> "grid_${showFavoritesOnly}_$selectedCategory"
+        }
+        AnimatedContent(
+            targetState = viewModeKey,
+            transitionSpec = { fadeIn(tween(240, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(150)) },
+            label = "discover_content_transition",
+            modifier = Modifier.fillMaxSize(),
+        ) { stateKey ->
+            when {
+                stateKey == "loading" -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = extra.accent)
+                    }
+                }
+                stateKey == "error" && communityState is UiState.Error -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        CosmicCard(
+                            cornerRadius = 22.dp,
+                            borderColor = extra.danger.copy(alpha = 0.65f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("discover_error_card"),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Warning,
+                                    contentDescription = "Load error",
+                                    tint = extra.danger,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Text(
+                                    text = "Couldn't load characters",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = communityState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = extra.danger,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         }
                     }
                 }
-            }
-            else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 158.dp),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 100.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    items(filtered, key = { it.id }) { card ->
-                        CharacterGridCard(
-                            card = card,
-                            isFavorite = card.id in favoriteIds,
-                            onClick = { onOpenChat(card) },
-                            onToggleFavorite = { onToggleFavorite(card.id) },
-                        )
+                filtered.isEmpty() -> {
+                    FadeInEntrance {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = if (showFavoritesOnly) "No Favorites Yet" else "No Characters Found",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = if (showFavoritesOnly) {
+                                        "Tap the star on any character card to bookmark it for solo chats and group adventures."
+                                    } else {
+                                        "No public characters yet. Create your first AI character with custom personas and worldbooks."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = extra.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(22.dp))
+                                if (!showFavoritesOnly) {
+                                    GlowPillButton(
+                                        text = "Create Character",
+                                        modifier = Modifier.testTag("discover_create_character_button"),
+                                        onClick = onCreateBot,
+                                    )
+                                }
+                            }
+                        }
                     }
-                    if (!showFavoritesOnly && communityList.isNotEmpty() && selectedCategory == "All" && searchQuery.isBlank()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Spacer(Modifier.height(8.dp))
+                }
+                else -> {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 158.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 100.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(filtered, key = { it.id }) { card ->
+                            CharacterGridCard(
+                                card = card,
+                                isFavorite = card.id in favoriteIds,
+                                onClick = { onOpenChat(card) },
+                                onToggleFavorite = { onToggleFavorite(card.id) },
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = tween(260, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(160),
+                                    placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                ),
+                            )
+                        }
+                        if (!showFavoritesOnly && communityList.isNotEmpty() && selectedCategory == "All" && searchQuery.isBlank()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Spacer(Modifier.height(8.dp))
+                            }
                         }
                     }
                 }
@@ -336,12 +434,13 @@ private fun CharacterGridCard(
     isFavorite: Boolean,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val extra = LocalLoreColors.current
     CosmicCard(
         cornerRadius = 20.dp,
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("character_card_${card.id}"),
     ) {

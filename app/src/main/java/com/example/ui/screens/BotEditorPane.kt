@@ -176,7 +176,7 @@ fun BotEditorPane(
             Text("Character definition *", style = MaterialTheme.typography.titleSmall)
             OutlinedTextField(
                 value = quickDefinition,
-                onValueChange = { onUpdateQuickDefinition(it.take(1500)) },
+                onValueChange = { onUpdateQuickDefinition(it.take(5000)) },
                 placeholder = {
                     Text(
                         "Describe a character you wish to create (e.g., a witty sky-pirate captain who secretly collects rare tea leaves...)",
@@ -250,7 +250,7 @@ fun BotEditorPane(
             )
             OutlinedTextField(
                 value = draft.intro,
-                onValueChange = { v -> onUpdateDraft { it.copy(intro = v.take(2500)) } },
+                onValueChange = { v -> onUpdateDraft { it.copy(intro = v.take(8000)) } },
                 placeholder = { Text("Set up the scene, location, atmosphere, and context in detail before the first message begins.", color = extra.textSecondary) },
                 minLines = 3,
                 maxLines = 6,
@@ -258,7 +258,7 @@ fun BotEditorPane(
                 colors = editorFieldColors(),
                 modifier = Modifier.fillMaxWidth().testTag("editor_intro_input"),
             )
-            CounterLine(draft.intro.length, 2500)
+            CounterLine(draft.intro.length, 8000)
 
             FieldWithHeader(
                 label = "Description *",
@@ -268,7 +268,7 @@ fun BotEditorPane(
             )
             OutlinedTextField(
                 value = draft.description,
-                onValueChange = { v -> onUpdateDraft { it.copy(description = v.take(6000)) } },
+                onValueChange = { v -> onUpdateDraft { it.copy(description = v.take(20000)) } },
                 placeholder = { Text("Two flowing paragraphs with no headings or bullets:\n\nFor a character: appearance/attire, then personality & abilities.\nFor a world/league: structure & scope, then dynamics & stakes.", color = extra.textSecondary) },
                 minLines = 5,
                 maxLines = 10,
@@ -276,7 +276,53 @@ fun BotEditorPane(
                 colors = editorFieldColors(),
                 modifier = Modifier.fillMaxWidth().testTag("editor_description_input"),
             )
-            CounterLine(draft.description.length, 6000)
+            CounterLine(draft.description.length, 20000)
+
+            FieldWithHeader(
+                label = "Must-Do Rules (Optional)",
+                askStudioLoading = studioFieldLoading == "Must-Do Rules",
+                askStudioEnabled = studioFieldLoading == null,
+                onAskStudio = { askStudioDialogField = "Must-Do Rules" },
+            )
+            OutlinedTextField(
+                value = draft.directives,
+                onValueChange = { v -> onUpdateDraft { it.copy(directives = v.take(8000)) } },
+                placeholder = {
+                    Text(
+                        "Opposite of Limitations — tell the bot what to make sure to ALWAYS do (e.g., use the correct offense or defense roster, track scores/injuries, match exact worldbook names).",
+                        color = extra.textSecondary,
+                    )
+                },
+                minLines = 3,
+                maxLines = 7,
+                shape = RoundedCornerShape(16.dp),
+                colors = editorFieldColors(),
+                modifier = Modifier.fillMaxWidth().testTag("editor_directives_input"),
+            )
+            CounterLine(draft.directives.length, 8000)
+
+            FieldWithHeader(
+                label = "Limitations (Optional)",
+                askStudioLoading = studioFieldLoading == "Limitations",
+                askStudioEnabled = studioFieldLoading == null,
+                onAskStudio = { askStudioDialogField = "Limitations" },
+            )
+            OutlinedTextField(
+                value = draft.limitations,
+                onValueChange = { v -> onUpdateDraft { it.copy(limitations = v.take(8000)) } },
+                placeholder = {
+                    Text(
+                        "Tell the chatbot what NOT to do (e.g., never speak or act for {{user}}, avoid modern slang, never break character).",
+                        color = extra.textSecondary,
+                    )
+                },
+                minLines = 3,
+                maxLines = 7,
+                shape = RoundedCornerShape(16.dp),
+                colors = editorFieldColors(),
+                modifier = Modifier.fillMaxWidth().testTag("editor_limitations_input"),
+            )
+            CounterLine(draft.limitations.length, 8000)
 
             // Example conversations card launching Reference Image 1 UI!
             val examplePairs = remember(draft.exampleDialogue) {
@@ -332,7 +378,7 @@ fun BotEditorPane(
             )
             OutlinedTextField(
                 value = draft.welcomeMessage,
-                onValueChange = { v -> onUpdateDraft { it.copy(welcomeMessage = v.take(3000)) } },
+                onValueChange = { v -> onUpdateDraft { it.copy(welcomeMessage = v.take(10000)) } },
                 placeholder = { Text("Use *asterisks for actions*, \"quotes for speech\", and {{user}} for the player's name.", color = extra.textSecondary) },
                 minLines = 4,
                 maxLines = 7,
@@ -340,7 +386,7 @@ fun BotEditorPane(
                 colors = editorFieldColors(),
                 modifier = Modifier.fillMaxWidth(),
             )
-            CounterLine(draft.welcomeMessage.length, 3000)
+            CounterLine(draft.welcomeMessage.length, 10000)
 
             // Categorized Tags picker card matching Reference Image 4!
             FieldWithHeader(label = "Tags (${draft.tags.size}/5)")
@@ -451,6 +497,8 @@ fun BotEditorPane(
             "Name" -> draft.name.isNotBlank()
             "Intro" -> draft.intro.isNotBlank()
             "Description" -> draft.description.isNotBlank()
+            "Must-Do Rules" -> draft.directives.isNotBlank()
+            "Limitations" -> draft.limitations.isNotBlank()
             "Example dialogue" -> draft.exampleDialogue.isNotBlank()
             "Welcome message" -> draft.welcomeMessage.isNotBlank()
             else -> false
@@ -671,10 +719,12 @@ private fun FieldWithHeader(
     ) {
         Text(text = label, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
         if (onAskStudio != null) {
+            val tagSuffix = label.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
             OutlinePillChip(
                 onClick = onAskStudio,
                 enabled = askStudioEnabled,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.testTag("ask_studio_button_$tagSuffix"),
             ) {
                 if (askStudioLoading) {
                     CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = extra.accent)

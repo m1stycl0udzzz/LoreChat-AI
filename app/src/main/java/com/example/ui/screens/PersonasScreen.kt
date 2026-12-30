@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.SatelliteAlt
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -95,10 +96,13 @@ import com.example.ui.theme.LocalLoreColors
 import com.example.ui.theme.portraitGradientColors
 import kotlinx.coroutines.launch
 
+private const val NO_PERSONA_SELECTED_ID = "__none__"
+
 @Composable
 fun PersonasScreen(
     personasState: UiState<List<Persona>>,
     onSavePersona: (String?, String, String, String, String, String?, String?, Boolean) -> Unit,
+    onDisableDefaultPersona: () -> Unit,
     onDeletePersona: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -108,8 +112,24 @@ fun PersonasScreen(
     var selectedPersonaId by remember { mutableStateOf<String?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
+    var awaitingNewPersona by remember { mutableStateOf(false) }
+    var knownPersonaIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val personaList = (personasState as? UiState.Success)?.data.orEmpty()
+    val defaultPersonaId = remember(personaList) { personaList.firstOrNull { it.defaultSelected }?.id }
+    val effectiveSelectedId = selectedPersonaId ?: defaultPersonaId ?: NO_PERSONA_SELECTED_ID
+
+    androidx.compose.runtime.LaunchedEffect(personaList) {
+        val currentIds = personaList.map { it.id }.toSet()
+        if (awaitingNewPersona) {
+            val createdId = currentIds.firstOrNull { it !in knownPersonaIds }
+            if (createdId != null) {
+                selectedPersonaId = createdId
+                awaitingNewPersona = false
+            }
+        }
+        knownPersonaIds = currentIds
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         when (personasState) {
@@ -117,7 +137,37 @@ fun PersonasScreen(
                 CircularProgressIndicator(color = extra.accent)
             }
             is UiState.Error -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(personasState.message, color = extra.danger, textAlign = TextAlign.Center)
+                CosmicCard(
+                    cornerRadius = 22.dp,
+                    borderColor = extra.danger.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personas_error_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Load error",
+                            tint = extra.danger,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Text(
+                            text = "Couldn't load personas",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = personasState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = extra.danger,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
             }
             is UiState.Success -> {
                 val personas = personasState.data
@@ -200,10 +250,15 @@ fun PersonasScreen(
                     }
                 } else {
                     // Full-bleed Immersive Persona Showcase
-                    val active = personas.firstOrNull { it.id == selectedPersonaId }
-                        ?: personas.firstOrNull { it.defaultSelected }
-                        ?: personas.first()
-                    var bioExpanded by remember(active.id) { mutableStateOf(false) }
+                    val isNoneSelected = effectiveSelectedId == NO_PERSONA_SELECTED_ID
+                    val active = if (isNoneSelected) {
+                        null
+                    } else {
+                        personas.firstOrNull { it.id == effectiveSelectedId }
+                            ?: personas.firstOrNull { it.defaultSelected }
+                            ?: personas.firstOrNull()
+                    }
+                    var bioExpanded by remember(active?.id ?: NO_PERSONA_SELECTED_ID) { mutableStateOf(false) }
 
                     Box(
                         modifier = Modifier
@@ -212,13 +267,51 @@ fun PersonasScreen(
                                 detectTapGestures(onDoubleTap = { showHud = !showHud })
                             },
                     ) {
-                        PortraitArt(
-                            name = active.name,
-                            portraitStyle = active.portraitStyle,
-                            portraitData = active.portraitData ?: active.avatarData,
-                            letterSize = 150.sp,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (active != null) {
+                            PortraitArt(
+                                name = active.name,
+                                portraitStyle = active.portraitStyle,
+                                portraitData = active.portraitData ?: active.avatarData,
+                                letterSize = 150.sp,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                Color(0xFF171329),
+                                                Color(0xFF0E0C1A),
+                                                Color(0xFF080710),
+                                            )
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.padding(bottom = 170.dp),
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = extra.accent.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, extra.accent.copy(alpha = 0.32f)),
+                                        modifier = Modifier.size(92.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PersonOff,
+                                                contentDescription = null,
+                                                tint = extra.accent.copy(alpha = 0.90f),
+                                                modifier = Modifier.size(40.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         // Soft atmospheric scrim so full-bleed artwork stays vivid behind translucent glass
                         Box(
@@ -377,38 +470,28 @@ fun PersonasScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        val anyDefault = personas.any { it.defaultSelected }
                                         Surface(
                                             shape = RoundedCornerShape(13.dp),
-                                            color = if (!anyDefault) extra.accent.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.10f),
+                                            color = if (isNoneSelected) extra.accent.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.10f),
                                             border = BorderStroke(
-                                                width = if (!anyDefault) 1.8.dp else 1.dp,
-                                                color = if (!anyDefault) extra.accent else Color.White.copy(alpha = 0.22f),
+                                                width = if (isNoneSelected) 2.2.dp else 1.dp,
+                                                color = if (isNoneSelected) extra.accent else Color.White.copy(alpha = 0.22f),
                                             ),
                                             modifier = Modifier
                                                 .size(52.dp)
                                                 .clip(RoundedCornerShape(13.dp))
                                                 .testTag("persona_none_tile")
                                                 .clickable {
-                                                    personas.firstOrNull { it.defaultSelected }?.let { def ->
-                                                        onSavePersona(
-                                                            def.id,
-                                                            def.name,
-                                                            def.gender,
-                                                            def.description,
-                                                            def.portraitStyle,
-                                                            def.portraitData,
-                                                            def.avatarData,
-                                                            false,
-                                                        )
-                                                    }
+                                                    selectedPersonaId = NO_PERSONA_SELECTED_ID
+                                                    showOverflowMenu = false
+                                                    onDisableDefaultPersona()
                                                 },
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
                                                 Icon(
                                                     Icons.Rounded.PersonOff,
-                                                    contentDescription = "No default persona",
-                                                    tint = Color.White.copy(alpha = 0.88f),
+                                                    contentDescription = "Disable default persona",
+                                                    tint = Color.White.copy(alpha = 0.90f),
                                                     modifier = Modifier.size(21.dp),
                                                 )
                                             }
@@ -420,6 +503,7 @@ fun PersonasScreen(
                                             modifier = Modifier
                                                 .size(52.dp)
                                                 .clip(RoundedCornerShape(13.dp))
+                                                .testTag("persona_add_tile")
                                                 .clickable {
                                                     editingPersona = null
                                                     showEditor = true
@@ -430,7 +514,7 @@ fun PersonasScreen(
                                             }
                                         }
                                         personas.forEach { p ->
-                                            val isCurrent = p.id == active.id
+                                            val isCurrent = !isNoneSelected && p.id == active?.id
                                             Box(
                                                 modifier = Modifier
                                                     .size(52.dp)
@@ -440,6 +524,7 @@ fun PersonasScreen(
                                                         color = if (isCurrent) extra.accent else Color.White.copy(alpha = 0.24f),
                                                         shape = RoundedCornerShape(13.dp),
                                                     )
+                                                    .testTag("persona_tile_${p.id}")
                                                     .clickable { selectedPersonaId = p.id },
                                             ) {
                                                 PortraitArt(
@@ -464,125 +549,209 @@ fun PersonasScreen(
                                         }
                                     }
 
-                                    // Name + gender symbol + In Use badge + overflow menu
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        val genderOpt = GenderOption.fromKey(active.gender)
-                                        Text(
-                                            text = active.name,
-                                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        if (genderOpt != null) {
-                                            Spacer(Modifier.width(7.dp))
+                                    if (active == null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
                                             Text(
-                                                text = genderOpt.symbol,
-                                                style = MaterialTheme.typography.titleLarge,
-                                                color = extra.accent,
+                                                text = "No Active Persona",
+                                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
-                                        }
-                                        if (active.defaultSelected) {
-                                            Spacer(Modifier.width(9.dp))
                                             Surface(
                                                 shape = RoundedCornerShape(999.dp),
-                                                color = extra.accent.copy(alpha = 0.26f),
-                                                border = BorderStroke(1.dp, extra.accent.copy(alpha = 0.65f)),
+                                                color = extra.accent.copy(alpha = 0.24f),
+                                                border = BorderStroke(1.dp, extra.accent.copy(alpha = 0.55f)),
                                             ) {
                                                 Text(
-                                                    text = "Active",
+                                                    text = "Default Profile",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = Color.White,
                                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                                                 )
                                             }
                                         }
-                                        Spacer(Modifier.weight(1f))
-                                        Box {
-                                            IconButton(onClick = { showOverflowMenu = true }) {
-                                                Icon(Icons.Rounded.MoreHoriz, "Persona options", tint = Color.White)
-                                            }
-                                            DropdownMenu(
-                                                expanded = showOverflowMenu,
-                                                onDismissRequest = { showOverflowMenu = false },
-                                                containerColor = MaterialTheme.colorScheme.surface,
-                                            ) {
-                                                DropdownMenuItem(
-                                                    text = { Text("Edit Persona") },
-                                                    onClick = {
-                                                        showOverflowMenu = false
-                                                        editingPersona = active
-                                                        showEditor = true
-                                                    },
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("Delete Persona", color = extra.danger) },
-                                                    onClick = {
-                                                        showOverflowMenu = false
-                                                        onDeletePersona(active.id)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    if (active.gender.isNotBlank()) {
-                                        val g = GenderOption.fromKey(active.gender)
-                                        if (g != null) {
-                                            Surface(
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = Color.White.copy(alpha = 0.12f),
-                                                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
-                                            ) {
-                                                Text(
-                                                    text = g.label,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = Color.White.copy(alpha = 0.92f),
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    Text(
-                                        text = active.description.ifBlank { "No bio added yet. Tap Edit to add appearance & backstory for your bots." },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.88f),
-                                        maxLines = if (bioExpanded) 14 else 3,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable { bioExpanded = !bioExpanded },
-                                    )
-
-                                    GlowPillButton(
-                                        text = if (active.defaultSelected) "Edit Persona" else "Select",
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("persona_select_button"),
-                                        onClick = {
-                                            if (active.defaultSelected) {
-                                                editingPersona = active
+                                        Text(
+                                            text = "Personas are disabled. New chats will use your account profile name without a persona backstory. Tap a portrait above to preview or select one.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White.copy(alpha = 0.84f),
+                                        )
+                                        GlowPillButton(
+                                            text = "Create Persona",
+                                            leadingContent = {
+                                                Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("persona_select_button"),
+                                            onClick = {
+                                                editingPersona = null
                                                 showEditor = true
-                                            } else {
-                                                onSavePersona(
-                                                    active.id,
-                                                    active.name,
-                                                    active.gender,
-                                                    active.description,
-                                                    active.portraitStyle,
-                                                    active.portraitData,
-                                                    active.avatarData,
-                                                    true,
+                                            },
+                                        )
+                                    } else {
+                                        // Name + gender symbol + Active badge + trailing overflow menu
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                val genderOpt = GenderOption.fromKey(active.gender)
+                                                Text(
+                                                    text = active.name,
+                                                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
                                                 )
+                                                if (genderOpt != null) {
+                                                    Spacer(Modifier.width(7.dp))
+                                                    Text(
+                                                        text = genderOpt.symbol,
+                                                        style = MaterialTheme.typography.titleLarge,
+                                                        color = extra.accent,
+                                                    )
+                                                }
+                                                if (active.defaultSelected) {
+                                                    Spacer(Modifier.width(9.dp))
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = extra.accent.copy(alpha = 0.26f),
+                                                        border = BorderStroke(1.dp, extra.accent.copy(alpha = 0.65f)),
+                                                    ) {
+                                                        Text(
+                                                            text = "Active",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                                        )
+                                                    }
+                                                }
                                             }
-                                        },
-                                    )
+                                            Box {
+                                                IconButton(onClick = { showOverflowMenu = true }) {
+                                                    Icon(Icons.Rounded.MoreHoriz, "Persona options", tint = Color.White)
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showOverflowMenu,
+                                                    onDismissRequest = { showOverflowMenu = false },
+                                                    containerColor = MaterialTheme.colorScheme.surface,
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Edit Persona") },
+                                                        onClick = {
+                                                            showOverflowMenu = false
+                                                            editingPersona = active
+                                                            showEditor = true
+                                                        },
+                                                    )
+                                                    if (active.defaultSelected) {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Disable Default") },
+                                                            onClick = {
+                                                                showOverflowMenu = false
+                                                                selectedPersonaId = NO_PERSONA_SELECTED_ID
+                                                                onDisableDefaultPersona()
+                                                            },
+                                                        )
+                                                    } else {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Set as Default") },
+                                                            onClick = {
+                                                                showOverflowMenu = false
+                                                                selectedPersonaId = active.id
+                                                                onSavePersona(
+                                                                    active.id,
+                                                                    active.name,
+                                                                    active.gender,
+                                                                    active.description,
+                                                                    active.portraitStyle,
+                                                                    active.portraitData,
+                                                                    active.avatarData,
+                                                                    true,
+                                                                )
+                                                            },
+                                                        )
+                                                    }
+                                                    DropdownMenuItem(
+                                                        text = { Text("Delete Persona", color = extra.danger) },
+                                                        onClick = {
+                                                            showOverflowMenu = false
+                                                            if (selectedPersonaId == active.id) {
+                                                                selectedPersonaId = null
+                                                            }
+                                                            onDeletePersona(active.id)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (active.gender.isNotBlank()) {
+                                            val g = GenderOption.fromKey(active.gender)
+                                            if (g != null) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = Color.White.copy(alpha = 0.12f),
+                                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
+                                                ) {
+                                                    Text(
+                                                        text = g.label,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White.copy(alpha = 0.92f),
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        Text(
+                                            text = active.description.ifBlank { "No bio added yet. Tap Edit to add appearance & backstory for your bots." },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White.copy(alpha = 0.88f),
+                                            maxLines = if (bioExpanded) 14 else 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { bioExpanded = !bioExpanded },
+                                        )
+
+                                        GlowPillButton(
+                                            text = if (active.defaultSelected) "Edit Persona" else "Select",
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("persona_select_button"),
+                                            onClick = {
+                                                if (active.defaultSelected) {
+                                                    editingPersona = active
+                                                    showEditor = true
+                                                } else {
+                                                    selectedPersonaId = active.id
+                                                    onSavePersona(
+                                                        active.id,
+                                                        active.name,
+                                                        active.gender,
+                                                        active.description,
+                                                        active.portraitStyle,
+                                                        active.portraitData,
+                                                        active.avatarData,
+                                                        true,
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -598,8 +767,14 @@ fun PersonasScreen(
             hasAnyPersonas = personaList.isNotEmpty(),
             onDismiss = { showEditor = false },
             onSave = { name, gender, desc, style, photo, avatar, isDefault ->
+                val edited = editingPersona
                 showEditor = false
-                onSavePersona(editingPersona?.id, name, gender, desc, style, photo, avatar, isDefault)
+                if (edited != null) {
+                    selectedPersonaId = edited.id
+                } else {
+                    awaitingNewPersona = true
+                }
+                onSavePersona(edited?.id, name, gender, desc, style, photo, avatar, isDefault)
             },
         )
     }
@@ -772,7 +947,7 @@ private fun PersonaEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("Set as Default Persona", style = MaterialTheme.typography.titleSmall)
                     Text("Auto-selected when starting new chats", style = MaterialTheme.typography.bodySmall, color = extra.textSecondary)
                 }

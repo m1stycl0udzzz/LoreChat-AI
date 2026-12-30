@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,8 +32,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,21 +47,31 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.data.CharacterDraft
 import com.example.data.MAX_WORLDBOOK_ENTRIES
 import com.example.data.MAX_WORLDBOOK_ENTRY_CHARS
@@ -75,6 +87,8 @@ import com.example.ui.components.OutlinePillChip
 import com.example.ui.components.WorldbookDryRunDialog
 import com.example.ui.theme.LocalLoreColors
 import java.util.UUID
+import kotlin.math.abs
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -173,50 +187,14 @@ fun WorldbookPane(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Enable", style = MaterialTheme.typography.titleSmall)
-                    Switch(
-                        checked = enabled,
-                        onCheckedChange = { enabled = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = extra.accent),
-                    )
-                }
-                if (editingIndex >= 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            enabled = editingIndex > 0,
-                            onClick = {
-                                moveEntry(editingIndex, editingIndex - 1)
-                                editingIndex -= 1
-                            },
-                            modifier = Modifier.testTag("wb_editor_move_up_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowUp,
-                                contentDescription = "Move entry up",
-                                tint = if (editingIndex > 0) extra.accent else extra.textSecondary.copy(alpha = 0.35f),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        IconButton(
-                            enabled = editingIndex < draft.worldbook.lastIndex,
-                            onClick = {
-                                moveEntry(editingIndex, editingIndex + 1)
-                                editingIndex += 1
-                            },
-                            modifier = Modifier.testTag("wb_editor_move_down_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Move entry down",
-                                tint = if (editingIndex < draft.worldbook.lastIndex) extra.accent else extra.textSecondary.copy(alpha = 0.35f),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
-                }
+                Text("Enable", style = MaterialTheme.typography.titleSmall)
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { enabled = it },
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = extra.accent),
+                )
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -525,12 +503,13 @@ fun WorldbookPane(
 
         Spacer(Modifier.height(10.dp))
 
+        val canReorder = search.isBlank() && draft.worldbook.size > 1
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = if (search.isNotBlank() && draft.worldbook.size > 1) {
-                    "${draft.worldbook.size} entries · Clear search to reorder"
-                } else {
-                    "${draft.worldbook.size} entries"
+                text = when {
+                    search.isNotBlank() && draft.worldbook.size > 1 -> "${draft.worldbook.size} entries · Clear search to reorder"
+                    canReorder -> "${draft.worldbook.size} entries · Drag to reorder"
+                    else -> "${draft.worldbook.size} entries"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = extra.textSecondary,
@@ -554,7 +533,97 @@ fun WorldbookPane(
                 }
             }
         } else {
+            val listState = rememberLazyListState()
+            val haptic = LocalHapticFeedback.current
+            val density = LocalDensity.current
+            val latestWorldbook by rememberUpdatedState(draft.worldbook)
+            val latestCanReorder by rememberUpdatedState(canReorder)
+            var draggedItemKey by remember { mutableStateOf<String?>(null) }
+            var draggingDeltaY by remember { mutableFloatStateOf(0f) }
+            var pendingSwapFromLayoutIndex by remember { mutableStateOf<Int?>(null) }
+            val autoScrollEdgePx = with(density) { 64.dp.toPx() }
+            val maxAutoScrollPx = with(density) { 14.dp.toPx() }
+
+            LaunchedEffect(canReorder) {
+                if (!canReorder) {
+                    draggedItemKey = null
+                    draggingDeltaY = 0f
+                    pendingSwapFromLayoutIndex = null
+                }
+            }
+
+            fun checkAndSwap(itemKey: String) {
+                if (!latestCanReorder) return
+                val list = latestWorldbook
+                val fromIdx = list.indexOfFirst { it.id == itemKey }
+                if (fromIdx !in list.indices) return
+                val visible = listState.layoutInfo.visibleItemsInfo
+                val currentItemInfo = visible.firstOrNull { it.key == itemKey } ?: return
+
+                if (pendingSwapFromLayoutIndex != null) {
+                    if (currentItemInfo.index == pendingSwapFromLayoutIndex) return
+                    pendingSwapFromLayoutIndex = null
+                }
+                if (currentItemInfo.index != fromIdx) return
+
+                val currentCenterY = currentItemInfo.offset + draggingDeltaY + currentItemInfo.size / 2f
+                val prevInfo = if (fromIdx > 0) visible.firstOrNull { it.index == fromIdx - 1 } else null
+                val nextInfo = if (fromIdx < list.lastIndex) visible.firstOrNull { it.index == fromIdx + 1 } else null
+
+                val targetInfo = when {
+                    draggingDeltaY > 0f && nextInfo != null &&
+                        currentCenterY > nextInfo.offset + nextInfo.size / 2f -> nextInfo
+                    draggingDeltaY < 0f && prevInfo != null &&
+                        currentCenterY < prevInfo.offset + prevInfo.size / 2f -> prevInfo
+                    else -> null
+                } ?: return
+
+                val toIdx = targetInfo.index
+                val deltaOffset = if (toIdx > fromIdx) {
+                    (targetInfo.offset + targetInfo.size) - (currentItemInfo.offset + currentItemInfo.size)
+                } else {
+                    targetInfo.offset - currentItemInfo.offset
+                }
+                pendingSwapFromLayoutIndex = currentItemInfo.index
+                moveEntry(fromIdx, toIdx)
+                draggingDeltaY -= deltaOffset
+            }
+
+            LaunchedEffect(draggedItemKey) {
+                val activeKey = draggedItemKey ?: return@LaunchedEffect
+                while (draggedItemKey == activeKey && latestCanReorder) {
+                    val layoutInfo = listState.layoutInfo
+                    val info = layoutInfo.visibleItemsInfo.firstOrNull { it.key == activeKey }
+                    if (info != null) {
+                        val visualTop = info.offset + draggingDeltaY
+                        val visualBottom = visualTop + info.size
+                        val viewportStart = layoutInfo.viewportStartOffset.toFloat()
+                        val viewportEnd = layoutInfo.viewportEndOffset.toFloat()
+                        val scrollDelta = when {
+                            visualTop < viewportStart + autoScrollEdgePx -> {
+                                val ratio = ((viewportStart + autoScrollEdgePx - visualTop) / autoScrollEdgePx).coerceIn(0f, 1f)
+                                -maxAutoScrollPx * ratio
+                            }
+                            visualBottom > viewportEnd - autoScrollEdgePx -> {
+                                val ratio = ((visualBottom - (viewportEnd - autoScrollEdgePx)) / autoScrollEdgePx).coerceIn(0f, 1f)
+                                maxAutoScrollPx * ratio
+                            }
+                            else -> 0f
+                        }
+                        if (abs(scrollDelta) > 0.5f) {
+                            val scrolled = listState.scrollBy(scrollDelta)
+                            if (abs(scrolled) > 0.1f) {
+                                draggingDeltaY += scrolled
+                                checkAndSwap(activeKey)
+                            }
+                        }
+                    }
+                    delay(16L)
+                }
+            }
+
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 12.dp),
@@ -566,7 +635,10 @@ fun WorldbookPane(
                             ?: "wb_${pair.first}_${pair.second.title.hashCode()}"
                     },
                 ) { _, (origIdx, entry) ->
-                    val canReorder = search.isBlank() && draft.worldbook.size > 1
+                    val entryKey = entry.id?.takeIf { it.isNotBlank() }
+                        ?: "wb_${origIdx}_${entry.title.hashCode()}"
+                    val isDragging = canReorder && draggedItemKey == entryKey
+                    val canDragEntry = canReorder && !entry.id.isNullOrBlank()
                     val triggerModeLabel = when {
                         entry.everyTurn -> "Every turn"
                         entry.stickyTurns == STICKY_UNTIL_MANUAL -> "Until disabled"
@@ -576,44 +648,87 @@ fun WorldbookPane(
                     }
                     CosmicCard(
                         cornerRadius = 18.dp,
-                        onClick = { openEditor(origIdx, entry) },
+                        borderColor = if (isDragging) extra.accent else null,
+                        onClick = { if (draggedItemKey == null) openEditor(origIdx, entry) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .animateItem(),
+                            .zIndex(if (isDragging) 1f else 0f)
+                            .then(if (!isDragging) Modifier.animateItem() else Modifier)
+                            .graphicsLayer {
+                                translationY = if (isDragging) draggingDeltaY else 0f
+                                scaleX = if (isDragging) 1.02f else 1f
+                                scaleY = if (isDragging) 1.02f else 1f
+                            }
+                            .pointerInput(entryKey, canDragEntry) {
+                                if (!canDragEntry) return@pointerInput
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        pendingSwapFromLayoutIndex = null
+                                        draggedItemKey = entryKey
+                                        draggingDeltaY = 0f
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        draggingDeltaY += dragAmount.y
+                                        checkAndSwap(entryKey)
+                                    },
+                                    onDragEnd = {
+                                        draggedItemKey = null
+                                        draggingDeltaY = 0f
+                                        pendingSwapFromLayoutIndex = null
+                                    },
+                                    onDragCancel = {
+                                        draggedItemKey = null
+                                        draggingDeltaY = 0f
+                                        pendingSwapFromLayoutIndex = null
+                                    },
+                                )
+                            },
                     ) {
                         Row(
                             modifier = Modifier.padding(start = 4.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (canReorder) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
+                            if (canDragEntry) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .size(48.dp)
+                                        .pointerInput(entryKey, canDragEntry) {
+                                            detectDragGestures(
+                                                onDragStart = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    pendingSwapFromLayoutIndex = null
+                                                    draggedItemKey = entryKey
+                                                    draggingDeltaY = 0f
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    draggingDeltaY += dragAmount.y
+                                                    checkAndSwap(entryKey)
+                                                },
+                                                onDragEnd = {
+                                                    draggedItemKey = null
+                                                    draggingDeltaY = 0f
+                                                    pendingSwapFromLayoutIndex = null
+                                                },
+                                                onDragCancel = {
+                                                    draggedItemKey = null
+                                                    draggingDeltaY = 0f
+                                                    pendingSwapFromLayoutIndex = null
+                                                },
+                                            )
+                                        }
+                                        .testTag("wb_drag_handle_$origIdx"),
                                 ) {
-                                    IconButton(
-                                        enabled = origIdx > 0,
-                                        onClick = { moveEntry(origIdx, origIdx - 1) },
-                                        modifier = Modifier.testTag("wb_move_up_$origIdx"),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowUp,
-                                            contentDescription = "Move ${entry.title} up",
-                                            tint = if (origIdx > 0) extra.accent else extra.textSecondary.copy(alpha = 0.28f),
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                    IconButton(
-                                        enabled = origIdx < draft.worldbook.lastIndex,
-                                        onClick = { moveEntry(origIdx, origIdx + 1) },
-                                        modifier = Modifier.testTag("wb_move_down_$origIdx"),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Move ${entry.title} down",
-                                            tint = if (origIdx < draft.worldbook.lastIndex) extra.accent else extra.textSecondary.copy(alpha = 0.28f),
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.DragHandle,
+                                        contentDescription = "Drag to reorder ${entry.title}",
+                                        tint = if (isDragging) extra.accent else extra.textSecondary,
+                                        modifier = Modifier.size(22.dp),
+                                    )
                                 }
                             } else {
                                 Spacer(Modifier.width(10.dp))

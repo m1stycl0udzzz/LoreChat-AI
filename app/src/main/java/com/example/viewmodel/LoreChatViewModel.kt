@@ -35,9 +35,13 @@ import com.example.data.WorldbookEntry
 import com.example.data.autoCapitalizeName
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -56,6 +60,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 private const val TAG = "LoreChatViewModel"
@@ -129,14 +135,58 @@ class LoreChatViewModel(
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toast: SharedFlow<String> = _toast.asSharedFlow()
 
+    private val _globalError = MutableStateFlow<String?>(null)
+    val globalError: StateFlow<String?> = _globalError.asStateFlow()
+
+    fun dismissGlobalError() {
+        _globalError.value = null
+    }
+
+    private fun reportError(message: String) {
+        val clean = message.trim().ifBlank { "Something went wrong. Please try again." }
+        _globalError.value = clean
+        _toast.tryEmit(clean)
+    }
+
     val profileState: StateFlow<UiState<com.example.data.UserProfile?>> =
         repository.observeProfile().toUiState("Failed to load profile.")
 
+    private val _liveCreatorDisplayName = MutableStateFlow(
+        userDisplayName.trim().ifBlank { "Creator" }.autoCapitalizeName()
+    )
+
+    private val _recentlySavedCharactersById = MutableStateFlow<Map<String, CharacterCard>>(emptyMap())
+    val recentlySavedCharactersById: StateFlow<Map<String, CharacterCard>> = _recentlySavedCharactersById.asStateFlow()
+    private val _optimisticSessionsById = MutableStateFlow<Map<String, ChatSession>>(emptyMap())
+    val optimisticSessionsById: StateFlow<Map<String, ChatSession>> = _optimisticSessionsById.asStateFlow()
+
     val communityState: StateFlow<UiState<List<CharacterCard>>> =
-        repository.observeCommunityCharacters().toUiState("Failed to load community bots.")
+        combine(
+            repository.observeCommunityCharacters(),
+            _liveCreatorDisplayName,
+        ) { cards, liveName ->
+            cards.map { card ->
+                if (card.ownerId == userId && card.creatorName != liveName) {
+                    card.copy(creatorName = liveName)
+                } else {
+                    card
+                }
+            }
+        }.toUiState("Failed to load community bots.")
 
     val myCharactersState: StateFlow<UiState<List<CharacterCard>>> =
-        repository.observeMyCharacters().toUiState("Failed to load your bots.")
+        combine(
+            repository.observeMyCharacters(),
+            _liveCreatorDisplayName,
+        ) { cards, liveName ->
+            cards.map { card ->
+                if (card.ownerId == userId && card.creatorName != liveName) {
+                    card.copy(creatorName = liveName)
+                } else {
+                    card
+                }
+            }
+        }.toUiState("Failed to load your bots.")
 
     val favoritesState: StateFlow<UiState<Set<String>>> =
         repository.observeFavoriteIds().toUiState("Failed to load favorites.")
@@ -147,6 +197,11 @@ class LoreChatViewModel(
     private val _optimisticDisabledWorldbookByChat = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     private val _optimisticPersistentWorldbookByChat = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     private val _optimisticPinnedMemoriesByChat = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    private val _snoozedWorldbookEntryIdsByChat = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    val snoozedWorldbookEntryIdsByChat: StateFlow<Map<String, Set<String>>> = _snoozedWorldbookEntryIdsByChat.asStateFlow()
+    private val _activeStickyWorldbookEntryIdsByChat = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    val activeStickyWorldbookEntryIdsByChat: StateFlow<Map<String, Set<String>>> = _activeStickyWorldbookEntryIdsByChat.asStateFlow()
+    private val snoozedWorldbookUntilMsgCount = mutableMapOf<String, Map<String, Int>>()
 
     val chatsState: StateFlow<UiState<List<ChatSession>>> =
         combine(
@@ -154,8 +209,10 @@ class LoreChatViewModel(
             _optimisticDisabledWorldbookByChat,
             _optimisticPersistentWorldbookByChat,
             _optimisticPinnedMemoriesByChat,
-        ) { chats, disabledOverrides, persistentOverrides, pinnedOverrides ->
-            chats.map { chat ->
+            _optimisticSessionsById,
+        ) { chats, disabledOverrides, persistentOverrides, pinnedOverrides, optimisticSessions ->
+            val merged = (chats + optimisticSessions.values).distinctBy { it.id }
+            merged.map { chat ->
                 val disabledOverride = disabledOverrides[chat.id]
                 val persistentOverride = persistentOverrides[chat.id]
                 val pinnedOverride = pinnedOverrides[chat.id]
@@ -214,30 +271,68 @@ class LoreChatViewModel(
         )
 
     private val _optimisticVariantSelections = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private val _optimisticDeletedIdsByChat = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    private val _optimisticPendingMessagesByChat = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
+    private val _failedReplyByChat = MutableStateFlow<Map<String, String>>(emptyMap())
+    val failedReplyByChat: StateFlow<Map<String, String>> = _failedReplyByChat.asStateFlow()
+    private var activeReplyJob: Job? = null
+
+    private fun cancelActiveReply(chatId: String? = null) {
+        val currentStreaming = _streamingState.value as? StreamingState.Generating
+        val shouldCancel = chatId == null || currentStreaming == null || currentStreaming.chatId == chatId
+        if (shouldCancel) {
+            activeReplyJob?.cancel()
+            activeReplyJob = null
+            if (chatId == null || currentStreaming?.chatId == chatId) {
+                _streamingState.value = StreamingState.Idle
+            }
+        }
+    }
+
+    private fun addOptimisticPendingMessage(chatId: String, message: ChatMessage) {
+        _optimisticPendingMessagesByChat.update { current ->
+            val existing = current[chatId].orEmpty().filterNot { it.id == message.id }
+            current + (chatId to (existing + message))
+        }
+    }
+
+    private fun removeOptimisticPendingMessage(chatId: String, messageId: String) {
+        _optimisticPendingMessagesByChat.update { current ->
+            val remaining = current[chatId].orEmpty().filterNot { it.id == messageId }
+            if (remaining.isEmpty()) current - chatId else current + (chatId to remaining)
+        }
+    }
 
     // Active chat messages & streaming state
     val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> =
         combine(
             _activeChatId.flatMapLatest { chatId ->
-                if (chatId.isNullOrBlank()) flowOf(emptyList())
-                else repository.observeMessages(chatId)
+                if (chatId.isNullOrBlank()) flowOf("" to emptyList<ChatMessage>())
+                else repository.observeMessages(chatId).map { chatId to it }
             },
             _optimisticVariantSelections,
-        ) { msgs, overrides ->
-            msgs.map { msg ->
-                if (msg.variants.isNotEmpty()) {
-                    val targetIdx = (overrides[msg.id] ?: msg.activeVariantIdx)
-                        .coerceIn(0, msg.variants.lastIndex)
-                    val resolvedText = msg.variants[targetIdx]
-                    if (msg.activeVariantIdx != targetIdx || msg.content != resolvedText) {
-                        msg.copy(activeVariantIdx = targetIdx, content = resolvedText)
+            _optimisticDeletedIdsByChat,
+            _optimisticPendingMessagesByChat,
+        ) { (chatId, msgs), overrides, deletedByChat, pendingByChat ->
+            val deletedIds = if (chatId.isBlank()) emptySet() else deletedByChat[chatId].orEmpty()
+            val pendingMsgs = if (chatId.isBlank()) emptyList() else pendingByChat[chatId].orEmpty()
+            (msgs + pendingMsgs)
+                .distinctBy { it.id }
+                .filterNot { it.id in deletedIds }
+                .map { msg ->
+                    if (msg.variants.isNotEmpty()) {
+                        val targetIdx = (overrides[msg.id] ?: msg.activeVariantIdx)
+                            .coerceIn(0, msg.variants.lastIndex)
+                        val resolvedText = msg.variants[targetIdx]
+                        if (msg.activeVariantIdx != targetIdx || msg.content != resolvedText) {
+                            msg.copy(activeVariantIdx = targetIdx, content = resolvedText)
+                        } else {
+                            msg
+                        }
                     } else {
                         msg
                     }
-                } else {
-                    msg
                 }
-            }
         }.toUiState("Failed to load messages.")
 
     private val _streamingState = MutableStateFlow<StreamingState>(StreamingState.Idle)
@@ -275,6 +370,16 @@ class LoreChatViewModel(
 
     private val _isSavingCharacter = MutableStateFlow(false)
     val isSavingCharacter: StateFlow<Boolean> = _isSavingCharacter.asStateFlow()
+
+    private val _saveStep = MutableStateFlow<String?>(null)
+    val saveStep: StateFlow<String?> = _saveStep.asStateFlow()
+
+    private val _saveCharacterError = MutableStateFlow<String?>(null)
+    val saveCharacterError: StateFlow<String?> = _saveCharacterError.asStateFlow()
+
+    fun clearSaveCharacterError() {
+        _saveCharacterError.value = null
+    }
 
     private val _studioTurns = MutableStateFlow<List<StudioTurn>>(emptyList())
     val studioTurns: StateFlow<List<StudioTurn>> = _studioTurns.asStateFlow()
@@ -319,22 +424,75 @@ class LoreChatViewModel(
     private val _pendingExtractedLore = MutableStateFlow<ExtractedLoreProposal?>(null)
     val pendingExtractedLore: StateFlow<ExtractedLoreProposal?> = _pendingExtractedLore.asStateFlow()
 
+    private var studioDraftDirty: Boolean = false
+    private val deletedStudioSessionKeys = mutableSetOf<String>()
+    private val pendingStudioSaveTimestamps = mutableMapOf<String, Long>()
     private var studioJob: Job? = null
     private var studioAutoSaveJob: Job? = null
     private var banterJob: Job? = null
     private val variantSaveJobs = mutableMapOf<String, Job>()
     private val stickyTurnsByChat = mutableMapOf<String, Map<String, Int>>()
     private val pendingWorldbookCallbacks = mutableMapOf<String, (WorldbookDraft) -> Unit>()
-    private val welcomeInFlightChatIds = mutableSetOf<String>()
+    private val _welcomeInFlightChatIds = MutableStateFlow<Set<String>>(emptySet())
+    val welcomeInFlightChatIds: StateFlow<Set<String>> = _welcomeInFlightChatIds.asStateFlow()
+    private val openingSoloChatIdsByBotId = mutableMapOf<String, String>()
+    private val pendingChatCreateJobs = mutableMapOf<String, Job>()
+    private var isCreatingGroupChat = false
 
     init {
         viewModelScope.launch {
             repository.ensureProfile(userDisplayName, userPhotoUrl)
+                .onFailure { err ->
+                    reportError(err.localizedMessage ?: "Failed to initialize profile.")
+                }
             repository.cleanupLegacyStarterCharacters()
         }
         viewModelScope.launch {
+            var lastSyncedCreatorName: String? = null
+            profileState.collect { state ->
+                val savedName = (state as? UiState.Success)?.data?.displayName?.trim()
+                if (!savedName.isNullOrBlank()) {
+                    _liveCreatorDisplayName.value = savedName
+                    if (lastSyncedCreatorName != savedName) {
+                        lastSyncedCreatorName = savedName
+                        repository.syncOwnedCharacterCreatorNames(savedName)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
             repository.observeStudioSessions().collect { saved ->
-                _studioSessions.value = saved
+                val remoteKeys = saved.mapTo(HashSet()) { it.key }
+                deletedStudioSessionKeys.removeAll { it !in remoteKeys }
+
+                val localByKey = _studioSessions.value.associateBy { it.key }
+                val merged = mutableListOf<StudioSession>()
+                val seenKeys = mutableSetOf<String>()
+
+                for (remote in saved) {
+                    if (remote.key in deletedStudioSessionKeys) continue
+                    val local = localByKey[remote.key]
+                    val pendingTs = pendingStudioSaveTimestamps[remote.key]
+                    val winner = if (local != null && (pendingTs != null && local.updatedAtMs >= remote.updatedAtMs)) {
+                        local
+                    } else {
+                        pendingStudioSaveTimestamps.remove(remote.key)
+                        remote
+                    }
+                    merged.add(winner)
+                    seenKeys.add(winner.key)
+                }
+
+                // Keep any brand-new local sessions whose Firestore write hasn't echoed back yet
+                for ((key, local) in localByKey) {
+                    if (key !in seenKeys && key !in deletedStudioSessionKeys && pendingStudioSaveTimestamps.containsKey(key)) {
+                        merged.add(local)
+                    }
+                }
+
+                _studioSessions.value = merged
+                    .sortedByDescending { it.updatedAtMs }
+                    .take(20)
             }
         }
     }
@@ -356,6 +514,9 @@ class LoreChatViewModel(
             appearancePrefs.updateDarkTheme(darkTheme)
             val currentAccent = (profileState.value as? UiState.Success)?.data?.accentColorHex ?: "#C77DFF"
             repository.updateAppearance(darkTheme, currentAccent)
+                .onFailure { err ->
+                    reportError(err.localizedMessage ?: "Couldn't save theme preference.")
+                }
         }
     }
 
@@ -364,6 +525,9 @@ class LoreChatViewModel(
             appearancePrefs.updateAccentHex(hex)
             val currentDark = (profileState.value as? UiState.Success)?.data?.darkTheme ?: true
             repository.updateAppearance(currentDark, hex)
+                .onFailure { err ->
+                    reportError(err.localizedMessage ?: "Couldn't save accent color.")
+                }
         }
     }
 
@@ -386,9 +550,11 @@ class LoreChatViewModel(
                 avatarData = avatarData,
                 clearPhotoUrl = clearPhotoUrl,
             ).onSuccess {
+                val clean = displayName.trim().ifBlank { "Creator" }.take(80)
+                _liveCreatorDisplayName.value = clean
                 emitToast("Profile updated!")
             }.onFailure { err ->
-                emitToast(err.message ?: "Failed to update profile.")
+                reportError(err.localizedMessage ?: "Failed to update profile.")
             }
         }
     }
@@ -399,10 +565,15 @@ class LoreChatViewModel(
 
     // --- CREATE / EDIT CHARACTER ---
 
-    private fun syncActiveStudioSession() {
-        val key = _activeStudioSessionKey.value
-        val curDraft = _draft.value
-        val curTurns = _studioTurns.value
+    private fun syncActiveStudioSession(
+        overrideKey: String? = null,
+        overrideDraft: CharacterDraft? = null,
+        overrideTurns: List<StudioTurn>? = null,
+        showErrorToast: Boolean = false,
+    ): Boolean {
+        val key = overrideKey ?: _activeStudioSessionKey.value
+        val curDraft = overrideDraft ?: _draft.value
+        val curTurns = overrideTurns ?: _studioTurns.value
         val existing = _studioSessions.value.firstOrNull { it.key == key }
         val keepCustom = existing?.customTitle == true && existing.title.isNotBlank()
         val title = if (keepCustom) {
@@ -412,6 +583,7 @@ class LoreChatViewModel(
                 curTurns.firstOrNull { it.isUser }?.text?.take(36) ?: "New conversation"
             }
         }
+        val nowMs = maxOf(System.currentTimeMillis(), (existing?.updatedAtMs ?: 0L) + 1L)
         val updated = StudioSession(
             key = key,
             botId = curDraft.id?.ifBlank { null } ?: existing?.botId,
@@ -419,21 +591,42 @@ class LoreChatViewModel(
             customTitle = keepCustom,
             draft = curDraft,
             turns = curTurns,
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = nowMs,
         )
+        deletedStudioSessionKeys.remove(key)
+        pendingStudioSaveTimestamps[key] = nowMs
         val others = _studioSessions.value.filterNot { it.key == key }
-        _studioSessions.value = listOf(updated) + others.take(19)
-        studioAutoSaveJob?.cancel()
-        viewModelScope.launch {
-            repository.saveStudioSession(updated)
+        _studioSessions.value = (listOf(updated) + others).take(20)
+        if (overrideKey == null || overrideKey == _activeStudioSessionKey.value) {
+            studioAutoSaveJob?.cancel()
+            studioDraftDirty = false
         }
+        viewModelScope.launch {
+            val result = repository.saveStudioSession(updated)
+            result.onSuccess {
+                if (pendingStudioSaveTimestamps[key] == nowMs) {
+                    pendingStudioSaveTimestamps.remove(key)
+                }
+            }.onFailure { err ->
+                if (pendingStudioSaveTimestamps[key] == nowMs) {
+                    pendingStudioSaveTimestamps.remove(key)
+                }
+                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not save Studio progress."
+                if (showErrorToast) {
+                    reportError(msg)
+                } else {
+                    emitToast(msg)
+                }
+            }
+        }
+        return true
     }
 
     private fun scheduleStudioAutoSave() {
         studioAutoSaveJob?.cancel()
         if (!hasUnsavedStudioContent()) return
         studioAutoSaveJob = viewModelScope.launch {
-            delay(800L)
+            delay(2500L)
             if (hasUnsavedStudioContent()) {
                 syncActiveStudioSession()
             }
@@ -443,15 +636,35 @@ class LoreChatViewModel(
     private fun hasUnsavedStudioContent(): Boolean {
         val d = _draft.value
         val activeKey = _activeStudioSessionKey.value
-        // Don't create phantom 0-message Recents entries just from opening an existing saved bot.
+        if (studioDraftDirty) return true
+        // Don't create phantom 0-message Recents entries just from opening an existing saved bot untouched.
         if (!d.id.isNullOrBlank() && _studioTurns.value.isEmpty() && _studioSessions.value.none { it.key == activeKey }) {
             return false
         }
         return _studioTurns.value.isNotEmpty() ||
             d.name.isNotBlank() ||
-            d.description.isNotBlank() ||
+            d.gender.isNotBlank() ||
             d.intro.isNotBlank() ||
+            d.description.isNotBlank() ||
+            d.directives.isNotBlank() ||
+            d.limitations.isNotBlank() ||
+            d.exampleDialogue.isNotBlank() ||
+            d.welcomeMessage.isNotBlank() ||
+            d.tags.isNotEmpty() ||
+            !d.portraitData.isNullOrBlank() ||
+            !d.avatarData.isNullOrBlank() ||
             d.worldbook.isNotEmpty()
+    }
+
+    private fun backfillPortraitForDraft(draft: CharacterDraft, botId: String?): CharacterDraft {
+        if (!draft.portraitData.isNullOrBlank() && !draft.avatarData.isNullOrBlank()) return draft
+        val targetId = draft.id?.takeIf { it.isNotBlank() } ?: botId?.takeIf { it.isNotBlank() } ?: return draft
+        val card = (myCharactersState.value as? UiState.Success)?.data?.firstOrNull { it.id == targetId } ?: return draft
+        return draft.copy(
+            id = draft.id ?: card.id,
+            portraitData = draft.portraitData ?: card.portraitData,
+            avatarData = draft.avatarData ?: card.avatarData,
+        )
     }
 
     /**
@@ -476,7 +689,7 @@ class LoreChatViewModel(
         val bestIdMatch = idMatches.maxWithOrNull(
             compareBy<StudioSession> { it.turns.isNotEmpty() }
                 .thenBy { it.turns.size }
-                .thenBy { -it.updatedAtMs }
+                .thenBy { it.updatedAtMs }
         )
         if (bestIdMatch != null && bestIdMatch.turns.isNotEmpty()) {
             return bestIdMatch
@@ -498,7 +711,7 @@ class LoreChatViewModel(
                         s.title.trim().equals(cleanName, ignoreCase = true))
             }.maxWithOrNull(
                 compareBy<StudioSession> { it.turns.size }
-                    .thenBy { -it.updatedAtMs }
+                    .thenBy { it.updatedAtMs }
             )
             if (legacyMatch != null) return legacyMatch
         }
@@ -518,6 +731,8 @@ class LoreChatViewModel(
         _quickDefinition.value = ""
         _pendingEditorProposal.value = null
         pendingWorldbookCallbacks.clear()
+        studioDraftDirty = false
+        _saveCharacterError.value = null
         _createTab.value = CreateModeTab.STUDIO
     }
 
@@ -527,19 +742,26 @@ class LoreChatViewModel(
         if (hasUnsavedStudioContent()) {
             syncActiveStudioSession()
         }
-        _activeStudioSessionKey.value = session.key
-        _draft.value = session.draft
-        _studioTurns.value = session.turns
+        val latest = _studioSessions.value.firstOrNull { it.key == session.key } ?: session
+        _activeStudioSessionKey.value = latest.key
+        _draft.value = backfillPortraitForDraft(latest.draft, latest.botId)
+        _studioTurns.value = latest.turns
         _pendingEditorProposal.value = null
+        studioDraftDirty = false
         _createTab.value = CreateModeTab.STUDIO
     }
 
     fun deleteStudioSession(session: StudioSession) {
         val deletingActive = session.key == _activeStudioSessionKey.value
+        val previousSessions = _studioSessions.value
         if (deletingActive) {
             stopStudioGeneration(silent = true)
+            studioAutoSaveJob?.cancel()
+            studioDraftDirty = false
         }
-        val remaining = _studioSessions.value.filterNot { it.key == session.key }
+        deletedStudioSessionKeys.add(session.key)
+        pendingStudioSaveTimestamps.remove(session.key)
+        val remaining = previousSessions.filterNot { it.key == session.key }
         _studioSessions.value = remaining
         if (deletingActive) {
             _pendingEditorProposal.value = null
@@ -547,7 +769,7 @@ class LoreChatViewModel(
             if (remaining.isNotEmpty()) {
                 val next = remaining.first()
                 _activeStudioSessionKey.value = next.key
-                _draft.value = next.draft
+                _draft.value = backfillPortraitForDraft(next.draft, next.botId)
                 _studioTurns.value = next.turns
             } else {
                 _activeStudioSessionKey.value = UUID.randomUUID().toString()
@@ -556,9 +778,14 @@ class LoreChatViewModel(
                 _quickDefinition.value = ""
             }
         }
-        emitToast("Studio chat deleted.")
         viewModelScope.launch {
             repository.deleteStudioSession(session.key)
+                .onSuccess { emitToast("Studio chat deleted.") }
+                .onFailure { err ->
+                    deletedStudioSessionKeys.remove(session.key)
+                    _studioSessions.value = previousSessions
+                    reportError(err.localizedMessage ?: "Failed to delete Studio chat.")
+                }
         }
     }
 
@@ -568,12 +795,17 @@ class LoreChatViewModel(
             emitToast("Please enter a chat name.")
             return
         }
-        _studioSessions.value = _studioSessions.value.map { s ->
+        val previousSessions = _studioSessions.value
+        _studioSessions.value = previousSessions.map { s ->
             if (s.key == session.key) s.copy(title = clean, customTitle = true) else s
         }
-        emitToast("Studio chat renamed.")
         viewModelScope.launch {
             repository.renameStudioSession(session.key, clean)
+                .onSuccess { emitToast("Studio chat renamed.") }
+                .onFailure { err ->
+                    _studioSessions.value = previousSessions
+                    reportError(err.localizedMessage ?: "Failed to rename Studio chat.")
+                }
         }
     }
 
@@ -585,22 +817,23 @@ class LoreChatViewModel(
         val existing = findOriginalStudioSessionForBot(card)
         if (existing != null) {
             _activeStudioSessionKey.value = existing.key
-            _draft.value = existing.draft.copy(
-                id = card.id,
-                portraitData = existing.draft.portraitData ?: card.portraitData,
-                avatarData = existing.draft.avatarData ?: card.avatarData,
-            )
+            val restored = backfillPortraitForDraft(existing.draft.copy(id = card.id), card.id)
+            _draft.value = restored
             _studioTurns.value = existing.turns
+            studioDraftDirty = false
             _createTab.value = CreateModeTab.STUDIO
             return
         }
         _activeStudioSessionKey.value = "bot_${card.id}"
+        studioDraftDirty = false
         _draft.value = CharacterDraft(
             id = card.id,
             name = card.name,
             gender = card.gender,
             intro = card.intro,
             description = card.description,
+            directives = card.directives,
+            limitations = card.limitations,
             exampleDialogue = card.exampleDialogue,
             welcomeMessage = card.welcomeMessage,
             tags = card.tags,
@@ -612,30 +845,43 @@ class LoreChatViewModel(
         )
         _studioTurns.value = emptyList()
         _createTab.value = CreateModeTab.STUDIO
+        val editId = card.id
         viewModelScope.launch {
-            val entries = repository.loadWorldbookForChat(card.id, card.ownerId)
-            _draft.value = _draft.value.copy(
-                worldbook = entries.mapIndexed { idx, e ->
-                    WorldbookDraft(
-                        id = e.id,
-                        title = e.title,
-                        content = e.content,
-                        enabled = e.enabled,
-                        everyTurn = e.everyTurn,
-                        keywords = e.keywords,
-                        requireKeywords = e.requireKeywords,
-                        excludeKeywords = e.excludeKeywords,
-                        wholeWord = e.wholeWord,
-                        stickyTurns = e.stickyTurns.toInt().coerceIn(0, STICKY_UNTIL_MANUAL),
-                        sortOrder = idx,
+            try {
+                val entries = repository.loadWorldbookForChat(card.id, card.ownerId)
+                if (_draft.value.id == editId && _draft.value.worldbook.isEmpty()) {
+                    _draft.value = _draft.value.copy(
+                        worldbook = entries.mapIndexed { idx, e ->
+                            WorldbookDraft(
+                                id = e.id,
+                                title = e.title,
+                                content = e.content,
+                                enabled = e.enabled,
+                                everyTurn = e.everyTurn,
+                                keywords = e.keywords,
+                                requireKeywords = e.requireKeywords,
+                                excludeKeywords = e.excludeKeywords,
+                                wholeWord = e.wholeWord,
+                                stickyTurns = e.stickyTurns.toInt().coerceIn(0, STICKY_UNTIL_MANUAL),
+                                sortOrder = idx,
+                            )
+                        }
                     )
                 }
-            )
+            } catch (e: CancellationException) {
+                if (e !is TimeoutCancellationException) throw e
+                reportError("Timed out loading worldbook entries.")
+            } catch (e: Exception) {
+                reportError(e.localizedMessage ?: "Couldn't load worldbook entries.")
+            }
         }
     }
 
     fun startNewCharacter(mode: CreateModeTab) {
         _showCreateSheet.value = false
+        if (hasUnsavedStudioContent()) {
+            syncActiveStudioSession()
+        }
         val freshKey = UUID.randomUUID().toString()
         _activeStudioSessionKey.value = freshKey
         _draft.value = CharacterDraft()
@@ -643,6 +889,8 @@ class LoreChatViewModel(
         _studioTurns.value = emptyList()
         _pendingEditorProposal.value = null
         pendingWorldbookCallbacks.clear()
+        studioDraftDirty = false
+        _saveCharacterError.value = null
         _createTab.value = mode
         _showCreateScreen.value = true
     }
@@ -666,58 +914,104 @@ class LoreChatViewModel(
         val existing = findOriginalStudioSessionForBot(card)
         _showCreateSheet.value = false
         _activeStudioSessionKey.value = existing?.key ?: "bot_${card.id}"
-        _draft.value = CharacterDraft(
-            id = card.id,
-            name = card.name,
-            gender = card.gender,
-            intro = card.intro,
-            description = card.description,
-            exampleDialogue = card.exampleDialogue,
-            welcomeMessage = card.welcomeMessage,
-            tags = card.tags,
-            visibility = VisibilityOption.fromKey(card.visibility),
-            disallowGroupChat = card.disallowGroupChat,
-            portraitStyle = card.portraitStyle,
-            portraitData = card.portraitData,
-            avatarData = card.avatarData,
-        )
+        studioDraftDirty = false
+
+        val hasSavedStudioDraft = existing != null && (
+            existing.turns.isNotEmpty() ||
+                existing.draft.name.isNotBlank() ||
+                existing.draft.description.isNotBlank() ||
+                existing.draft.intro.isNotBlank() ||
+                existing.draft.directives.isNotBlank() ||
+                existing.draft.limitations.isNotBlank() ||
+                existing.draft.worldbook.isNotEmpty()
+            )
+
+        _draft.value = if (hasSavedStudioDraft && existing != null) {
+            backfillPortraitForDraft(
+                draft = existing.draft.copy(id = card.id),
+                botId = card.id,
+            )
+        } else {
+            CharacterDraft(
+                id = card.id,
+                name = card.name,
+                gender = card.gender,
+                intro = card.intro,
+                description = card.description,
+                directives = card.directives,
+                limitations = card.limitations,
+                exampleDialogue = card.exampleDialogue,
+                welcomeMessage = card.welcomeMessage,
+                tags = card.tags,
+                visibility = VisibilityOption.fromKey(card.visibility),
+                disallowGroupChat = card.disallowGroupChat,
+                portraitStyle = card.portraitStyle,
+                portraitData = card.portraitData,
+                avatarData = card.avatarData,
+            )
+        }
         _createTab.value = initialTab
+        _saveCharacterError.value = null
         _showCreateScreen.value = true
         _studioTurns.value = existing?.turns.orEmpty()
         _pendingEditorProposal.value = null
 
-        // Load existing worldbook entries for editing without spawning duplicate empty Studio sessions
-        viewModelScope.launch {
-            val entries = repository.loadWorldbookForChat(card.id, card.ownerId)
-            _draft.value = _draft.value.copy(
-                worldbook = entries.mapIndexed { idx, e ->
-                    WorldbookDraft(
-                        id = e.id,
-                        title = e.title,
-                        content = e.content,
-                        enabled = e.enabled,
-                        everyTurn = e.everyTurn,
-                        keywords = e.keywords,
-                        requireKeywords = e.requireKeywords,
-                        excludeKeywords = e.excludeKeywords,
-                        wholeWord = e.wholeWord,
-                        stickyTurns = e.stickyTurns.toInt().coerceIn(0, STICKY_UNTIL_MANUAL),
-                        sortOrder = idx,
-                    )
+        // Only load Firestore worldbook entries if the restored Studio draft didn't already have its own worldbook progress
+        if (!hasSavedStudioDraft || existing?.draft?.worldbook.isNullOrEmpty()) {
+            val targetKey = _activeStudioSessionKey.value
+            viewModelScope.launch {
+                try {
+                    val entries = repository.loadWorldbookForChat(card.id, card.ownerId)
+                    if (_activeStudioSessionKey.value == targetKey && _draft.value.worldbook.isEmpty()) {
+                        _draft.value = _draft.value.copy(
+                            worldbook = entries.mapIndexed { idx, e ->
+                                WorldbookDraft(
+                                    id = e.id,
+                                    title = e.title,
+                                    content = e.content,
+                                    enabled = e.enabled,
+                                    everyTurn = e.everyTurn,
+                                    keywords = e.keywords,
+                                    requireKeywords = e.requireKeywords,
+                                    excludeKeywords = e.excludeKeywords,
+                                    wholeWord = e.wholeWord,
+                                    stickyTurns = e.stickyTurns.toInt().coerceIn(0, STICKY_UNTIL_MANUAL),
+                                    sortOrder = idx,
+                                )
+                            }
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    if (e !is TimeoutCancellationException) throw e
+                    reportError("Timed out loading worldbook entries.")
+                } catch (e: Exception) {
+                    reportError(e.localizedMessage ?: "Couldn't load worldbook entries.")
                 }
-            )
-            if (existing != null) {
-                syncActiveStudioSession()
             }
         }
     }
 
     fun closeCreateScreen() {
         studioAutoSaveJob?.cancel()
-        if (hasUnsavedStudioContent()) {
+        val hadChanges = studioDraftDirty
+        val shouldPersist = hasUnsavedStudioContent()
+        if (shouldPersist) {
+            syncActiveStudioSession(showErrorToast = true)
+            if (hadChanges) {
+                emitToast("Studio progress saved.")
+            }
+        }
+        _saveCharacterError.value = null
+        _showCreateScreen.value = false
+    }
+
+    fun flushStudioSession() {
+        studioAutoSaveJob?.cancel()
+        if (_showCreateScreen.value && hasUnsavedStudioContent()) {
+            syncActiveStudioSession()
+        } else if (studioDraftDirty && hasUnsavedStudioContent()) {
             syncActiveStudioSession()
         }
-        _showCreateScreen.value = false
     }
 
     fun openGroupBuilder() {
@@ -730,11 +1024,16 @@ class LoreChatViewModel(
     }
 
     fun setCreateTab(tab: CreateModeTab) {
+        if (studioDraftDirty && hasUnsavedStudioContent()) {
+            syncActiveStudioSession()
+        }
         _createTab.value = tab
     }
 
     fun updateDraft(transform: (CharacterDraft) -> CharacterDraft) {
         _draft.value = transform(_draft.value)
+        _saveCharacterError.value = null
+        studioDraftDirty = true
         scheduleStudioAutoSave()
     }
 
@@ -767,12 +1066,12 @@ class LoreChatViewModel(
                 emitToast("Character drafted! Add tags & example chats if you'd like.")
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Quick mode timed out", e)
-                emitToast("Generation timed out. Please try again.")
+                reportError("Quick character generation timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Quick mode failed", e)
-                emitToast(e.localizedMessage ?: "AI generation failed.")
+                reportError(e.localizedMessage ?: "AI generation failed.")
             } finally {
                 _isQuickGenerating.value = false
             }
@@ -814,22 +1113,32 @@ class LoreChatViewModel(
                     )
                     "Intro" -> StudioDiffProposal(
                         summary = "Update $fieldKey",
-                        intro = generated.take(2500),
+                        intro = generated.take(8000),
                         beforeSnapshot = baseDraft,
                     )
                     "Description" -> StudioDiffProposal(
                         summary = "Update $fieldKey",
-                        description = generated.take(6000),
+                        description = generated.take(20000),
+                        beforeSnapshot = baseDraft,
+                    )
+                    "Must-Do Rules" -> StudioDiffProposal(
+                        summary = "Update $fieldKey",
+                        directives = generated.take(8000),
+                        beforeSnapshot = baseDraft,
+                    )
+                    "Limitations" -> StudioDiffProposal(
+                        summary = "Update $fieldKey",
+                        limitations = generated.take(8000),
                         beforeSnapshot = baseDraft,
                     )
                     "Example dialogue" -> StudioDiffProposal(
                         summary = "Update $fieldKey",
-                        exampleDialogue = generated.take(3500),
+                        exampleDialogue = generated.take(10000),
                         beforeSnapshot = baseDraft,
                     )
                     "Welcome message" -> StudioDiffProposal(
                         summary = "Update $fieldKey",
-                        welcomeMessage = generated.take(3000),
+                        welcomeMessage = generated.take(10000),
                         beforeSnapshot = baseDraft,
                     )
                     "Tags" -> {
@@ -867,12 +1176,12 @@ class LoreChatViewModel(
                 syncActiveStudioSession()
                 _pendingEditorProposal.value = turn.id to proposal
             } catch (e: TimeoutCancellationException) {
-                emitToast("Studio timed out. Try again.")
+                reportError("Studio timed out generating $fieldKey. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ask Studio field failed", e)
-                emitToast(e.localizedMessage ?: "Studio generation failed.")
+                reportError(e.localizedMessage ?: "Studio generation failed.")
             } finally {
                 _studioFieldLoading.value = null
             }
@@ -917,12 +1226,12 @@ class LoreChatViewModel(
                 syncActiveStudioSession()
                 _pendingEditorProposal.value = turn.id to proposal
             } catch (e: TimeoutCancellationException) {
-                emitToast("Studio timed out. Try again.")
+                reportError("Studio timed out generating Worldbook lore. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ask Studio worldbook failed", e)
-                emitToast(e.localizedMessage ?: "Failed to generate lore entry.")
+                reportError(e.localizedMessage ?: "Failed to generate lore entry.")
             } finally {
                 _studioFieldLoading.value = null
             }
@@ -933,10 +1242,85 @@ class LoreChatViewModel(
         if (_isStudioSending.value) return
         val clean = prompt.trim()
         if (clean.isEmpty()) return
+        val targetSessionKey = _activeStudioSessionKey.value
+        val targetDraft = _draft.value
         val priorHistory = _studioTurns.value
         val userTurn = StudioTurn(UUID.randomUUID().toString(), isUser = true, text = clean)
-        _studioTurns.value = priorHistory + userTurn
-        syncActiveStudioSession()
+        val turnsWithUser = priorHistory + userTurn
+        _studioTurns.value = turnsWithUser
+        syncActiveStudioSession(
+            overrideKey = targetSessionKey,
+            overrideDraft = targetDraft,
+            overrideTurns = turnsWithUser,
+            showErrorToast = true,
+        )
+        executeStudioRequest(
+            cleanPrompt = clean,
+            targetSessionKey = targetSessionKey,
+            targetDraft = targetDraft,
+            priorHistory = priorHistory,
+            turnsWithUser = turnsWithUser,
+            activeMode = _studioMode.value,
+        )
+    }
+
+    fun retryStudioMessage(
+        errorTurnId: String,
+        prompt: String,
+        overrideMode: StudioMode? = null,
+    ) {
+        if (_isStudioSending.value) return
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return
+        if (overrideMode != null) {
+            _studioMode.value = overrideMode
+        }
+        val targetSessionKey = _activeStudioSessionKey.value
+        val targetDraft = _draft.value
+        val currentTurns = _studioTurns.value
+        val errIdx = currentTurns.indexOfFirst { it.id == errorTurnId }
+        val turnsWithoutError = if (errIdx >= 0) {
+            currentTurns.filterNot { it.id == errorTurnId }
+        } else {
+            currentTurns
+        }
+        // Build clean prior history before the matching user prompt so it isn't duplicated
+        val lastUserIdx = turnsWithoutError.indexOfLast { it.isUser && it.text.trim() == clean }
+        val priorHistory = if (lastUserIdx >= 0) {
+            turnsWithoutError.subList(0, lastUserIdx)
+        } else {
+            turnsWithoutError
+        }
+        val turnsWithUser = if (lastUserIdx >= 0) {
+            turnsWithoutError
+        } else {
+            turnsWithoutError + StudioTurn(UUID.randomUUID().toString(), isUser = true, text = clean)
+        }
+        _studioTurns.value = turnsWithUser
+        syncActiveStudioSession(
+            overrideKey = targetSessionKey,
+            overrideDraft = targetDraft,
+            overrideTurns = turnsWithUser,
+            showErrorToast = true,
+        )
+        executeStudioRequest(
+            cleanPrompt = clean,
+            targetSessionKey = targetSessionKey,
+            targetDraft = targetDraft,
+            priorHistory = priorHistory,
+            turnsWithUser = turnsWithUser,
+            activeMode = overrideMode ?: _studioMode.value,
+        )
+    }
+
+    private fun executeStudioRequest(
+        cleanPrompt: String,
+        targetSessionKey: String,
+        targetDraft: CharacterDraft,
+        priorHistory: List<StudioTurn>,
+        turnsWithUser: List<StudioTurn>,
+        activeMode: StudioMode,
+    ) {
         studioJob?.cancel()
         studioJob = viewModelScope.launch {
             _isStudioSending.value = true
@@ -972,11 +1356,10 @@ class LoreChatViewModel(
             }
             var detectedEdit = false
             var detectedWorldbook = false
-            val activeMode = _studioMode.value
             try {
                 val res = aiService.sendStudioMessage(
-                    userPrompt = clean,
-                    currentDraft = _draft.value,
+                    userPrompt = cleanPrompt,
+                    currentDraft = targetDraft,
                     studioHistory = priorHistory,
                     studioMode = activeMode,
                     onStage = { stage ->
@@ -1062,7 +1445,7 @@ class LoreChatViewModel(
                         if (detectedWorldbook) "Wrote structured worldbook lore entries" else null,
                     )
                 }
-                _studioTurns.value = _studioTurns.value + StudioTurn(
+                val replyTurn = StudioTurn(
                     id = UUID.randomUUID().toString(),
                     isUser = false,
                     text = res.replyText,
@@ -1071,15 +1454,50 @@ class LoreChatViewModel(
                     analysisNotes = res.analysisNotes,
                     modeLabel = activeMode.label,
                 )
-                syncActiveStudioSession()
+                if (_activeStudioSessionKey.value == targetSessionKey) {
+                    val updatedTurns = _studioTurns.value + replyTurn
+                    _studioTurns.value = updatedTurns
+                    syncActiveStudioSession(
+                        overrideKey = targetSessionKey,
+                        overrideTurns = updatedTurns,
+                        showErrorToast = true,
+                    )
+                } else {
+                    val sess = _studioSessions.value.firstOrNull { it.key == targetSessionKey }
+                    val updatedTurns = (sess?.turns ?: turnsWithUser) + replyTurn
+                    syncActiveStudioSession(
+                        overrideKey = targetSessionKey,
+                        overrideDraft = sess?.draft ?: targetDraft,
+                        overrideTurns = updatedTurns,
+                        showErrorToast = true,
+                    )
+                }
             } catch (e: TimeoutCancellationException) {
-                emitToast("Studio timed out. Please try again.")
-                _studioTurns.value = _studioTurns.value + StudioTurn(
+                reportError("Studio timed out. Tap Retry or Try Fast to send again.")
+                val timeoutTurn = StudioTurn(
                     id = UUID.randomUUID().toString(),
                     isUser = false,
-                    text = "Studio timed out waiting for a response. Please try again or shorten your request.",
+                    text = if (activeMode != StudioMode.FAST) {
+                        "Studio timed out waiting for a response on ${activeMode.label} mode. Tap Retry or Try Fast to send your prompt again."
+                    } else {
+                        "Studio timed out waiting for a response. Tap Retry to send your prompt again."
+                    },
+                    modeLabel = activeMode.label,
+                    isError = true,
+                    retryPrompt = cleanPrompt,
                 )
-                syncActiveStudioSession()
+                if (_activeStudioSessionKey.value == targetSessionKey) {
+                    val updatedTurns = _studioTurns.value + timeoutTurn
+                    _studioTurns.value = updatedTurns
+                    syncActiveStudioSession(overrideKey = targetSessionKey, overrideTurns = updatedTurns)
+                } else {
+                    val sess = _studioSessions.value.firstOrNull { it.key == targetSessionKey }
+                    syncActiveStudioSession(
+                        overrideKey = targetSessionKey,
+                        overrideDraft = sess?.draft ?: targetDraft,
+                        overrideTurns = (sess?.turns ?: turnsWithUser) + timeoutTurn,
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1087,18 +1505,33 @@ class LoreChatViewModel(
                 val rawMsg = e.localizedMessage.orEmpty()
                 val friendly = when {
                     rawMsg.contains("unexpected", ignoreCase = true) || rawMsg.isBlank() ->
-                        "Studio ran into a temporary hiccup. Try sending again or switch to Fast / Balanced mode."
+                        "Studio ran into a temporary hiccup. Tap Retry or Try Fast below."
                     rawMsg.contains("app check", ignoreCase = true) ->
                         "Studio couldn't verify app access ($rawMsg)."
                     else ->
-                        "Studio hit an error: $rawMsg. Please try again."
+                        "Studio hit an error: $rawMsg"
                 }
-                _studioTurns.value = _studioTurns.value + StudioTurn(
+                reportError(friendly)
+                val errTurn = StudioTurn(
                     id = UUID.randomUUID().toString(),
                     isUser = false,
                     text = friendly,
+                    modeLabel = activeMode.label,
+                    isError = true,
+                    retryPrompt = cleanPrompt,
                 )
-                syncActiveStudioSession()
+                if (_activeStudioSessionKey.value == targetSessionKey) {
+                    val updatedTurns = _studioTurns.value + errTurn
+                    _studioTurns.value = updatedTurns
+                    syncActiveStudioSession(overrideKey = targetSessionKey, overrideTurns = updatedTurns)
+                } else {
+                    val sess = _studioSessions.value.firstOrNull { it.key == targetSessionKey }
+                    syncActiveStudioSession(
+                        overrideKey = targetSessionKey,
+                        overrideDraft = sess?.draft ?: targetDraft,
+                        overrideTurns = (sess?.turns ?: turnsWithUser) + errTurn,
+                    )
+                }
             } finally {
                 pacingJob.cancel()
                 _studioProgress.value = null
@@ -1141,10 +1574,12 @@ class LoreChatViewModel(
             d.copy(
                 name = proposal.name?.take(80) ?: d.name,
                 gender = proposal.gender ?: d.gender,
-                intro = proposal.intro?.take(2500) ?: d.intro,
-                description = proposal.description?.take(6000) ?: d.description,
-                exampleDialogue = proposal.exampleDialogue?.take(3500) ?: d.exampleDialogue,
-                welcomeMessage = proposal.welcomeMessage?.take(3000) ?: d.welcomeMessage,
+                intro = proposal.intro?.take(8000) ?: d.intro,
+                description = proposal.description?.take(20000) ?: d.description,
+                directives = proposal.directives?.take(8000) ?: d.directives,
+                limitations = proposal.limitations?.take(8000) ?: d.limitations,
+                exampleDialogue = proposal.exampleDialogue?.take(10000) ?: d.exampleDialogue,
+                welcomeMessage = proposal.welcomeMessage?.take(10000) ?: d.welcomeMessage,
                 tags = proposal.tags ?: d.tags,
                 portraitStyle = proposal.portraitStyle ?: d.portraitStyle,
                 worldbook = mergedWb.take(MAX_WORLDBOOK_ENTRIES),
@@ -1163,7 +1598,7 @@ class LoreChatViewModel(
         proposal.worldbookEntries.firstOrNull()?.let { firstEntry ->
             pendingWorldbookCallbacks.remove(turnId)?.invoke(firstEntry)
         }
-        syncActiveStudioSession()
+        syncActiveStudioSession(showErrorToast = true)
         emitToast("Applied changes! Tap 'View changes made' anytime to review.")
     }
 
@@ -1179,7 +1614,7 @@ class LoreChatViewModel(
             _pendingEditorProposal.value = null
         }
         pendingWorldbookCallbacks.remove(turnId)
-        syncActiveStudioSession()
+        syncActiveStudioSession(showErrorToast = true)
         emitToast("Declined changes. Your bot was not modified.")
     }
 
@@ -1189,45 +1624,75 @@ class LoreChatViewModel(
     }
 
     fun saveCharacterAndOptionallyChat(startChatAfter: Boolean) {
+        if (_isSavingCharacter.value) return
         val current = _draft.value
         if (current.name.isBlank()) {
-            emitToast("Please enter a name for your bot.")
+            val msg = "Please enter a name for your bot before saving."
+            _saveCharacterError.value = msg
+            emitToast(msg)
             return
         }
         if (current.description.isBlank()) {
-            emitToast("Please enter a character description.")
+            val msg = "Please enter a character description before saving."
+            _saveCharacterError.value = msg
+            emitToast(msg)
             return
         }
+        _saveCharacterError.value = null
+        studioAutoSaveJob?.cancel()
+        val existingCard = current.id?.takeIf { it.isNotBlank() }?.let { id ->
+            (myCharactersState.value as? UiState.Success)?.data?.firstOrNull { it.id == id }
+        }
+        val skipPortrait = existingCard != null && existingCard.portraitData == current.portraitData
+        val skipAvatar = existingCard != null && existingCard.avatarData == current.avatarData
+
         viewModelScope.launch {
             _isSavingCharacter.value = true
-            val res = repository.saveCharacter(current, userDisplayName)
-            _isSavingCharacter.value = false
+            _saveStep.value = "1. checking auth"
+            val currentCreatorName = _liveCreatorDisplayName.value.ifBlank { resolvedAccountName.value }
+            val res = try {
+                repository.saveCharacter(
+                    draft = current,
+                    creatorName = currentCreatorName,
+                    skipPortraitUpload = skipPortrait,
+                    skipAvatarUpload = skipAvatar,
+                    onStepChange = { step -> _saveStep.value = step },
+                )
+            } finally {
+                _isSavingCharacter.value = false
+                _saveStep.value = null
+            }
             res.onSuccess { charId ->
+                _saveCharacterError.value = null
                 _draft.value = _draft.value.copy(id = charId)
-                if (_studioTurns.value.isNotEmpty() || _studioSessions.value.any { it.key == _activeStudioSessionKey.value }) {
-                    syncActiveStudioSession()
+                studioDraftDirty = false
+                val card = CharacterCard(
+                    id = charId,
+                    ownerId = userId,
+                    creatorName = currentCreatorName,
+                    name = current.name,
+                    gender = current.gender,
+                    intro = current.intro,
+                    description = current.description,
+                    directives = current.directives,
+                    limitations = current.limitations,
+                    exampleDialogue = current.exampleDialogue,
+                    welcomeMessage = current.welcomeMessage,
+                    tags = current.tags,
+                    visibility = current.visibility.key,
+                    disallowGroupChat = current.disallowGroupChat,
+                    portraitStyle = current.portraitStyle,
+                    portraitData = current.portraitData,
+                    avatarData = current.avatarData,
+                    worldbookCount = current.worldbook.size.toLong(),
+                )
+                _recentlySavedCharactersById.update { it + (charId to card) }
+                if (_studioTurns.value.isNotEmpty()) {
+                    syncActiveStudioSession(showErrorToast = true)
                 }
                 _showCreateScreen.value = false
                 emitToast("Saved ${current.name}!")
                 if (startChatAfter) {
-                    val card = CharacterCard(
-                        id = charId,
-                        ownerId = userId,
-                        creatorName = userDisplayName,
-                        name = current.name,
-                        gender = current.gender,
-                        intro = current.intro,
-                        description = current.description,
-                        exampleDialogue = current.exampleDialogue,
-                        welcomeMessage = current.welcomeMessage,
-                        tags = current.tags,
-                        visibility = current.visibility.key,
-                        disallowGroupChat = current.disallowGroupChat,
-                        portraitStyle = current.portraitStyle,
-                        portraitData = current.portraitData,
-                        avatarData = current.avatarData,
-                        worldbookCount = current.worldbook.size.toLong(),
-                    )
                     openOrCreateSoloChat(card)
                 } else {
                     val openChatId = _activeChatId.value
@@ -1235,28 +1700,96 @@ class LoreChatViewModel(
                         (chatsState.value as? UiState.Success)?.data?.firstOrNull { it.id == id }
                     }
                     if (openSession != null && charId in openSession.memberIds) {
-                        loadWorldbookForSession(openSession)
+                        loadWorldbookForSession(openSession, forceRefresh = true)
                     }
                 }
             }.onFailure { err ->
-                emitToast(err.localizedMessage ?: "Failed to save character.")
+                val msg = err.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Failed to save character. Please try again."
+                _saveCharacterError.value = msg
+                reportError(msg)
             }
         }
     }
 
+    private fun cleanupLocalChatState(deletedChatIds: Collection<String>) {
+        if (deletedChatIds.isEmpty()) return
+        val idSet = deletedChatIds.toSet()
+        if (_activeChatId.value in idSet) {
+            closeChat()
+        }
+        val iterator = lastActiveBranchByRootChatId.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key in idSet || entry.value in idSet) {
+                iterator.remove()
+            }
+        }
+        idSet.forEach { id ->
+            stickyTurnsByChat.remove(id)
+            snoozedWorldbookUntilMsgCount.remove(id)
+            pendingChatCreateJobs.remove(id)?.cancel()
+        }
+        _optimisticSessionsById.update { it - idSet }
+        _optimisticPendingMessagesByChat.update { it - idSet }
+        _welcomeInFlightChatIds.update { it - idSet }
+        _optimisticDisabledWorldbookByChat.update { it - idSet }
+        _optimisticPersistentWorldbookByChat.update { it - idSet }
+        _optimisticPinnedMemoriesByChat.update { it - idSet }
+        _optimisticDeletedIdsByChat.update { it - idSet }
+        _failedReplyByChat.update { it - idSet }
+        _snoozedWorldbookEntryIdsByChat.update { it - idSet }
+        _activeStickyWorldbookEntryIdsByChat.update { it - idSet }
+        viewModelScope.launch {
+            idSet.forEach { id -> appearancePrefs.saveDraft(id, "") }
+        }
+    }
+
     fun deleteCharacter(characterId: String) {
+        val allChats = (chatsState.value as? UiState.Success)?.data.orEmpty()
+        val openSession = _activeChatId.value?.let { openId -> allChats.firstOrNull { it.id == openId } }
+        if (openSession != null && characterId in openSession.memberIds &&
+            (openSession.chatType != "GROUP" || openSession.memberIds.all { it == characterId })
+        ) {
+            closeChat()
+        }
+
+        // Remove any Studio session/draft tied to this bot so saving later never hits NOT_FOUND
+        _recentlySavedCharactersById.update { it - characterId }
+        _studioSessions.value = _studioSessions.value.filterNot {
+            it.botId == characterId || it.draft.id == characterId || it.key == "bot_$characterId"
+        }
+        if (_draft.value.id == characterId) {
+            stopStudioGeneration(silent = true)
+            _activeStudioSessionKey.value = UUID.randomUUID().toString()
+            _draft.value = CharacterDraft()
+            _studioTurns.value = emptyList()
+            _pendingEditorProposal.value = null
+            pendingWorldbookCallbacks.clear()
+        }
+
         viewModelScope.launch {
             repository.deleteCharacter(characterId)
-                .onSuccess { emitToast("Character deleted.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Delete failed.") }
+                .onSuccess { deletedChatIds ->
+                    _recentlySavedCharactersById.update { it - characterId }
+                    cleanupLocalChatState(deletedChatIds)
+                    emitToast(
+                        if (deletedChatIds.isNotEmpty()) "Character and its chats deleted."
+                        else "Character deleted."
+                    )
+                }
+                .onFailure { err ->
+                    reportError(err.localizedMessage ?: "Delete failed.")
+                }
         }
     }
 
     fun duplicateCharacter(card: CharacterCard) {
         viewModelScope.launch {
-            repository.duplicateCharacter(card, userDisplayName)
+            val currentCreatorName = _liveCreatorDisplayName.value.ifBlank { resolvedAccountName.value }
+            repository.duplicateCharacter(card, currentCreatorName)
                 .onSuccess { emitToast("Duplicated ${card.name}!") }
-                .onFailure { emitToast(it.localizedMessage ?: "Duplicate failed.") }
+                .onFailure { reportError(it.localizedMessage ?: "Duplicate failed.") }
         }
     }
 
@@ -1268,7 +1801,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.setFavorite(characterId, makeFav)
                 .onSuccess { emitToast(if (makeFav) "Added to Favorites" else "Removed from Favorites") }
-                .onFailure { emitToast(it.localizedMessage ?: "Could not update favorite.") }
+                .onFailure { reportError(it.localizedMessage ?: "Could not update favorite.") }
         }
     }
 
@@ -1292,7 +1825,15 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.savePersona(id, name, gender, description, portraitStyle, portraitData, avatarData, defaultSelected)
                 .onSuccess { emitToast("Saved persona $displayName") }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to save persona.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to save persona.") }
+        }
+    }
+
+    fun disableDefaultPersona() {
+        viewModelScope.launch {
+            repository.clearDefaultPersonas()
+                .onSuccess { emitToast("Default persona disabled — using Default Profile.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to disable persona.") }
         }
     }
 
@@ -1300,16 +1841,17 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.deletePersona(personaId)
                 .onSuccess { emitToast("Persona deleted.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to delete persona.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to delete persona.") }
         }
     }
 
     // --- CHATS (SOLO & GROUP) ---
 
     fun allAccessibleCharacters(): List<CharacterCard> {
-        val comm = (communityState.value as? UiState.Success)?.data.orEmpty()
+        val recent = _recentlySavedCharactersById.value.values.toList()
         val mine = (myCharactersState.value as? UiState.Success)?.data.orEmpty()
-        return (mine + comm).distinctBy { it.id }
+        val comm = (communityState.value as? UiState.Success)?.data.orEmpty()
+        return (recent + mine + comm).distinctBy { it.id }
     }
 
     private fun resolveUserName(activePersona: Persona? = null): String {
@@ -1325,16 +1867,26 @@ class LoreChatViewModel(
         )
     }
 
-    private fun checkAndAutoSendWelcome(session: ChatSession, explicitCharacter: CharacterCard? = null) {
+    private fun checkAndAutoSendWelcome(
+        session: ChatSession,
+        explicitCharacter: CharacterCard? = null,
+        knownEmpty: Boolean = false,
+    ) {
         if (session.chatType != "SOLO") return
         val targetId = explicitCharacter?.id ?: session.memberIds.firstOrNull() ?: return
         val character = explicitCharacter ?: allAccessibleCharacters().firstOrNull { it.id == targetId } ?: return
-        if (character.welcomeMessage.isBlank()) return
-        if (!welcomeInFlightChatIds.add(session.id)) return
+        if (character.welcomeMessage.isBlank()) {
+            _welcomeInFlightChatIds.update { it - session.id }
+            return
+        }
+        val alreadyMarked = session.id in _welcomeInFlightChatIds.value
+        if (!knownEmpty && alreadyMarked) return
+        _welcomeInFlightChatIds.update { it + session.id }
         viewModelScope.launch {
             try {
-                val messages = repository.getMessagesOnce(session.id)
-                if (messages.isEmpty()) {
+                pendingChatCreateJobs[session.id]?.join()
+                val shouldSend = if (knownEmpty) true else repository.getMessagesOnce(session.id).isEmpty()
+                if (shouldSend) {
                     val personas = (personasState.value as? UiState.Success)?.data.orEmpty()
                     val activePersona = personas.firstOrNull { it.id == session.activePersonaId }
                     val welcomeContent = aiService.substituteRoleplayPlaceholders(
@@ -1342,7 +1894,18 @@ class LoreChatViewModel(
                         charName = character.name,
                         userName = resolveUserName(activePersona),
                     )
-                    repository.appendMessage(
+                    val msgId = repository.newMessageId(session.id)
+                    val pendingWelcome = ChatMessage(
+                        id = msgId,
+                        senderType = "BOT",
+                        senderId = character.id,
+                        senderName = character.name,
+                        senderStyle = character.portraitStyle,
+                        content = welcomeContent,
+                        modelUsed = "Intro",
+                    )
+                    addOptimisticPendingMessage(session.id, pendingWelcome)
+                    val res = repository.appendMessage(
                         chatId = session.id,
                         senderType = "BOT",
                         senderId = character.id,
@@ -1351,10 +1914,23 @@ class LoreChatViewModel(
                         content = welcomeContent,
                         modelUsed = "Intro",
                         triggeredLore = emptyList(),
+                        explicitMessageId = msgId,
                     )
+                    if (res.isFailure) {
+                        removeOptimisticPendingMessage(session.id, msgId)
+                        reportError(res.exceptionOrNull()?.localizedMessage ?: "Couldn't send welcome message.")
+                    }
                 }
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Auto-welcome timed out for ${session.id}", e)
+                reportError("Timed out starting the welcome message.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Auto-welcome failed for ${session.id}", e)
+                reportError(e.localizedMessage ?: "Couldn't send welcome message.")
             } finally {
-                welcomeInFlightChatIds.remove(session.id)
+                _welcomeInFlightChatIds.update { it - session.id }
             }
         }
     }
@@ -1399,16 +1975,23 @@ class LoreChatViewModel(
     }
 
     private val worldbookParentByEntryId = mutableMapOf<String, String>()
+    private var loadedWorldbookMemberKey: String? = null
 
     fun closeChat() {
+        val closingId = _activeChatId.value
         stopGroupBanter()
+        cancelActiveReply()
         _activeChatId.value = null
         _streamingState.value = StreamingState.Idle
         _activeChatWorldbook.value = emptyList()
         _activeChatWorldbookCharIds.value = emptyMap()
+        loadedWorldbookMemberKey = null
         _replySuggestions.value = emptyList()
         _isLoadingSuggestions.value = false
         _optimisticVariantSelections.value = emptyMap()
+        if (!closingId.isNullOrBlank()) {
+            _optimisticDeletedIdsByChat.update { it - closingId }
+        }
         variantSaveJobs.values.forEach { it.cancel() }
         variantSaveJobs.clear()
         worldbookParentByEntryId.clear()
@@ -1442,12 +2025,12 @@ class LoreChatViewModel(
                 if (list.isEmpty()) emitToast("Couldn't draft suggestions right now.")
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Reply suggestions timed out", e)
-                emitToast("Suggestions timed out. Try again.")
+                reportError("Suggestions timed out. Try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Reply suggestions failed", e)
-                emitToast("Couldn't generate suggestions.")
+                reportError(e.localizedMessage ?: "Couldn't generate suggestions.")
             } finally {
                 _isLoadingSuggestions.value = false
             }
@@ -1455,6 +2038,7 @@ class LoreChatViewModel(
     }
 
     fun openOrCreateSoloChat(character: CharacterCard) {
+        _recentlySavedCharactersById.update { it + (character.id to character) }
         val defaultPersona = (personasState.value as? UiState.Success)?.data
             ?.firstOrNull { it.defaultSelected }
         val existingChats = (chatsState.value as? UiState.Success)?.data.orEmpty()
@@ -1468,7 +2052,9 @@ class LoreChatViewModel(
                         chatId = existing.id,
                         activePersonaId = defaultPersona.id,
                         updatePersona = true,
-                    )
+                    ).onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't apply default persona.")
+                    }
                 }
                 existing.copy(activePersonaId = defaultPersona.id)
             } else {
@@ -1477,32 +2063,57 @@ class LoreChatViewModel(
             openChat(sessionToOpen.id)
             return
         }
-        viewModelScope.launch {
-            repository.createChatSession(
-                title = character.name,
-                chatType = "SOLO",
-                members = listOf(character),
-                activePersonaId = defaultPersona?.id,
-            ).onSuccess { chatId ->
-                _activeChatId.value = chatId
-                val entries = repository.loadWorldbookForChat(character.id, character.ownerId)
-                worldbookParentByEntryId.clear()
-                entries.forEach { worldbookParentByEntryId[it.id] = character.id }
-                _activeChatWorldbookCharIds.value = worldbookParentByEntryId.toMap()
-                _activeChatWorldbook.value = entries
-                val newSession = (chatsState.value as? UiState.Success)?.data?.firstOrNull { it.id == chatId }
-                    ?: ChatSession(
-                        id = chatId,
-                        title = character.name,
-                        chatType = "SOLO",
-                        memberIds = listOf(character.id),
-                        activePersonaId = defaultPersona?.id,
-                    )
-                checkAndAutoSendWelcome(newSession, explicitCharacter = character)
-            }.onFailure {
-                emitToast(it.localizedMessage ?: "Failed to start chat.")
+
+        openingSoloChatIdsByBotId[character.id]?.let { inFlightChatId ->
+            _activeChatId.value = inFlightChatId
+            return
+        }
+
+        val chatId = repository.newChatId()
+        openingSoloChatIdsByBotId[character.id] = chatId
+        val newSession = ChatSession(
+            id = chatId,
+            title = character.name,
+            chatType = "SOLO",
+            memberIds = listOf(character.id),
+            memberNames = listOf(character.name),
+            memberStyles = listOf(com.example.data.PortraitStyle.fromKey(character.portraitStyle).key),
+            activePersonaId = defaultPersona?.id,
+            lastMessagePreview = character.intro.ifBlank { "Ready to begin the scene." }.take(300),
+            lastSpeakerName = character.name,
+        )
+        _optimisticSessionsById.update { it + (chatId to newSession) }
+        if (character.welcomeMessage.isNotBlank()) {
+            _welcomeInFlightChatIds.update { it + chatId }
+        }
+        _activeChatId.value = chatId
+        loadWorldbookForMembers(listOf(character))
+
+        val createJob = viewModelScope.launch {
+            try {
+                val res = repository.createChatSession(
+                    title = character.name,
+                    chatType = "SOLO",
+                    members = listOf(character),
+                    activePersonaId = defaultPersona?.id,
+                    explicitChatId = chatId,
+                )
+                if (res.isSuccess) {
+                    checkAndAutoSendWelcome(newSession, explicitCharacter = character, knownEmpty = true)
+                } else {
+                    _welcomeInFlightChatIds.update { it - chatId }
+                    _optimisticSessionsById.update { it - chatId }
+                    if (_activeChatId.value == chatId) {
+                        _activeChatId.value = null
+                    }
+                    reportError(res.exceptionOrNull()?.localizedMessage ?: "Failed to start chat.")
+                }
+            } finally {
+                openingSoloChatIdsByBotId.remove(character.id, chatId)
+                pendingChatCreateJobs.remove(chatId)
             }
         }
+        pendingChatCreateJobs[chatId] = createJob
     }
 
     fun createGroupChat(title: String, members: List<CharacterCard>) {
@@ -1510,64 +2121,123 @@ class LoreChatViewModel(
             emitToast("Pick at least 2 bots for a group chat.")
             return
         }
+        if (isCreatingGroupChat) return
+        isCreatingGroupChat = true
+        val safeMembers = members.take(com.example.data.MAX_GROUP_BOTS)
+        _recentlySavedCharactersById.update { cur ->
+            cur + safeMembers.associateBy { it.id }
+        }
         val defaultPersona = (personasState.value as? UiState.Success)?.data
             ?.firstOrNull { it.defaultSelected }
-        val safeTitle = title.trim().ifBlank { members.joinToString(" & ") { it.name }.take(60) }
-        viewModelScope.launch {
-            repository.createChatSession(
-                title = safeTitle,
-                chatType = "GROUP",
-                members = members.take(com.example.data.MAX_GROUP_BOTS),
-                activePersonaId = defaultPersona?.id,
-            ).onSuccess { chatId ->
-                _showGroupBuilder.value = false
-                _activeChatId.value = chatId
-                loadWorldbookForMembers(members)
-                _activeTab.value = LoreTab.CHATS
-                emitToast("Created group chat \"$safeTitle\"!")
-            }.onFailure {
-                emitToast(it.localizedMessage ?: "Failed to create group chat.")
+        val safeTitle = title.trim().ifBlank { safeMembers.joinToString(" & ") { it.name }.take(60) }
+        val chatId = repository.newChatId()
+        val newSession = ChatSession(
+            id = chatId,
+            title = safeTitle,
+            chatType = "GROUP",
+            memberIds = safeMembers.map { it.id },
+            memberNames = safeMembers.map { it.name },
+            memberStyles = safeMembers.map { com.example.data.PortraitStyle.fromKey(it.portraitStyle).key },
+            activePersonaId = defaultPersona?.id,
+            lastMessagePreview = "Group chat with ${safeMembers.joinToString(", ") { it.name }}".take(300),
+            lastSpeakerName = safeMembers.first().name,
+        )
+        _optimisticSessionsById.update { it + (chatId to newSession) }
+        _showGroupBuilder.value = false
+        _activeChatId.value = chatId
+        _activeTab.value = LoreTab.CHATS
+        loadWorldbookForMembers(safeMembers)
+
+        val createJob = viewModelScope.launch {
+            try {
+                val res = repository.createChatSession(
+                    title = safeTitle,
+                    chatType = "GROUP",
+                    members = safeMembers,
+                    activePersonaId = defaultPersona?.id,
+                    explicitChatId = chatId,
+                )
+                if (res.isSuccess) {
+                    emitToast("Created group chat \"$safeTitle\"!")
+                } else {
+                    _optimisticSessionsById.update { it - chatId }
+                    if (_activeChatId.value == chatId) {
+                        _activeChatId.value = null
+                    }
+                    reportError(res.exceptionOrNull()?.localizedMessage ?: "Failed to create group chat.")
+                }
+            } finally {
+                isCreatingGroupChat = false
+                pendingChatCreateJobs.remove(chatId)
             }
         }
+        pendingChatCreateJobs[chatId] = createJob
     }
 
-    private fun loadWorldbookForSession(session: ChatSession) {
+    private fun worldbookMembersKey(members: List<CharacterCard>): String =
+        members.map { it.id }.sorted().joinToString(",")
+
+    private fun loadWorldbookForSession(session: ChatSession, forceRefresh: Boolean = false) {
         val all = allAccessibleCharacters()
         val members = session.memberIds.mapNotNull { id -> all.firstOrNull { it.id == id } }
-        loadWorldbookForMembers(members)
+        loadWorldbookForMembers(members, forceRefresh = forceRefresh)
     }
 
-    private fun loadWorldbookForMembers(members: List<CharacterCard>) {
+    private fun loadWorldbookForMembers(members: List<CharacterCard>, forceRefresh: Boolean = false) {
+        val targetKey = worldbookMembersKey(members)
         viewModelScope.launch {
-            val combined = mutableListOf<WorldbookEntry>()
-            val parentMap = mutableMapOf<String, String>()
-            members.forEach { member ->
-                val entries = repository.loadWorldbookForChat(member.id, member.ownerId)
-                entries.forEach { parentMap[it.id] = member.id }
-                combined += entries
+            try {
+                val loadedPairs = withTimeout(15_000L) {
+                    coroutineScope {
+                        members.map { member ->
+                            async {
+                                member.id to repository.loadWorldbookForChat(
+                                    characterId = member.id,
+                                    ownerId = member.ownerId,
+                                    forceRefresh = forceRefresh,
+                                )
+                            }
+                        }.awaitAll()
+                    }
+                }
+                val combined = mutableListOf<WorldbookEntry>()
+                val parentMap = mutableMapOf<String, String>()
+                loadedPairs.forEach { (charId, entries) ->
+                    entries.forEach { parentMap[it.id] = charId }
+                    combined += entries
+                }
+                worldbookParentByEntryId.clear()
+                worldbookParentByEntryId.putAll(parentMap)
+                loadedWorldbookMemberKey = targetKey
+                _activeChatWorldbookCharIds.value = parentMap.toMap()
+                _activeChatWorldbook.value = combined
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Worldbook load timed out", e)
+                reportError("Timed out loading worldbook entries.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Worldbook load failed", e)
+                reportError(e.localizedMessage ?: "Couldn't load worldbook entries.")
             }
-            worldbookParentByEntryId.clear()
-            worldbookParentByEntryId.putAll(parentMap)
-            _activeChatWorldbookCharIds.value = parentMap.toMap()
-            _activeChatWorldbook.value = combined
         }
     }
 
     fun refreshActiveChatWorldbook(session: ChatSession) {
-        loadWorldbookForSession(session)
+        loadWorldbookForSession(session, forceRefresh = true)
     }
 
     fun updateChatModel(chatId: String, model: ChatModelOption) {
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, selectedModel = model)
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update model.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update model.") }
         }
     }
 
     fun updateChatStyle(chatId: String, style: ChatStyleOption) {
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, chatStyle = style)
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update chat style.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update chat style.") }
         }
     }
 
@@ -1575,7 +2245,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateChatSettings(chatId = chatId, chatType = chatType)
                 .onSuccess { emitToast("Chat type updated to ${ChatTypeOption.fromKey(chatType).label}!") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update chat type.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update chat type.") }
         }
     }
 
@@ -1586,6 +2256,9 @@ class LoreChatViewModel(
             repository.updateChatSettings(chatId = chatId, activePersonaId = personaId, updatePersona = true)
                 .onSuccess {
                     emitToast(if (personaName != null) "Roleplaying as $personaName" else "Switched to Default Profile")
+                }
+                .onFailure { err ->
+                    reportError(err.localizedMessage ?: "Couldn't switch persona.")
                 }
         }
     }
@@ -1602,12 +2275,15 @@ class LoreChatViewModel(
                 temperature = temperature,
                 memoryDepth = memoryDepth,
                 customInstructions = customInstructions,
-            ).onSuccess { emitToast("Chat settings saved.") }
+            )
+                .onSuccess { emitToast("Chat settings saved.") }
+                .onFailure { err -> reportError(err.localizedMessage ?: "Couldn't save chat settings.") }
         }
     }
 
     fun toggleWorldbookForChat(session: ChatSession, entryId: String, enabled: Boolean) {
         if (entryId.isBlank()) return
+        clearSnoozeForEntry(session.id, entryId)
         val currentDisabled = _optimisticDisabledWorldbookByChat.value[session.id] ?: session.disabledWorldbookEntryIds
         val nextDisabled = if (enabled) {
             currentDisabled.filterNot { it == entryId }
@@ -1616,20 +2292,7 @@ class LoreChatViewModel(
         }
         _optimisticDisabledWorldbookByChat.update { it + (session.id to nextDisabled) }
         if (!enabled) {
-            stickyTurnsByChat[session.id]?.let { sticky ->
-                if (entryId in sticky) {
-                    stickyTurnsByChat[session.id] = sticky - entryId
-                }
-            }
-            val currentPersistent = _optimisticPersistentWorldbookByChat.value[session.id]
-                ?: session.activePersistentWorldbookEntryIds
-            if (entryId in currentPersistent) {
-                val nextPersistent = currentPersistent.filterNot { it == entryId }
-                _optimisticPersistentWorldbookByChat.update { it + (session.id to nextPersistent) }
-                viewModelScope.launch {
-                    repository.updateChatActivePersistentWorldbookEntries(session.id, nextPersistent)
-                }
-            }
+            removeEntryFromActiveSticky(session, entryId)
         }
         viewModelScope.launch {
             repository.updateChatDisabledWorldbookEntries(session.id, nextDisabled)
@@ -1637,8 +2300,70 @@ class LoreChatViewModel(
                     emitToast(if (enabled) "Entry enabled for this chat." else "Entry disabled for this chat.")
                 }
                 .onFailure { err ->
-                    emitToast(err.localizedMessage ?: "Couldn't update chat worldbook.")
+                    _optimisticDisabledWorldbookByChat.update { it + (session.id to currentDisabled) }
+                    reportError(err.localizedMessage ?: "Couldn't update chat worldbook.")
                 }
+        }
+    }
+
+    fun snoozeWorldbookUntilNextKeyword(session: ChatSession, entryId: String) {
+        if (entryId.isBlank()) return
+        val currentMsgCount = (activeMessagesState.value as? UiState.Success)?.data?.size ?: 0
+        val nextMap = snoozedWorldbookUntilMsgCount[session.id].orEmpty().toMutableMap()
+        nextMap[entryId] = currentMsgCount
+        snoozedWorldbookUntilMsgCount[session.id] = nextMap
+        _snoozedWorldbookEntryIdsByChat.update { it + (session.id to nextMap.keys.toSet()) }
+        removeEntryFromActiveSticky(session, entryId)
+        emitToast("Disabled until its next keyword is mentioned.")
+    }
+
+    private fun clearSnoozeForEntry(chatId: String, entryId: String) {
+        val current = snoozedWorldbookUntilMsgCount[chatId] ?: return
+        if (entryId !in current) return
+        val next = current - entryId
+        if (next.isEmpty()) {
+            snoozedWorldbookUntilMsgCount.remove(chatId)
+            _snoozedWorldbookEntryIdsByChat.update { it - chatId }
+        } else {
+            snoozedWorldbookUntilMsgCount[chatId] = next
+            _snoozedWorldbookEntryIdsByChat.update { it + (chatId to next.keys.toSet()) }
+        }
+    }
+
+    private fun applyClearedSnoozes(chatId: String, cleared: Set<String>) {
+        if (cleared.isEmpty()) return
+        val current = snoozedWorldbookUntilMsgCount[chatId] ?: return
+        val next = current - cleared
+        if (next.isEmpty()) {
+            snoozedWorldbookUntilMsgCount.remove(chatId)
+            _snoozedWorldbookEntryIdsByChat.update { it - chatId }
+        } else {
+            snoozedWorldbookUntilMsgCount[chatId] = next
+            _snoozedWorldbookEntryIdsByChat.update { it + (chatId to next.keys.toSet()) }
+        }
+    }
+
+    private fun removeEntryFromActiveSticky(session: ChatSession, entryId: String) {
+        stickyTurnsByChat[session.id]?.let { sticky ->
+            if (entryId in sticky) {
+                val updated = sticky - entryId
+                stickyTurnsByChat[session.id] = updated
+                _activeStickyWorldbookEntryIdsByChat.update {
+                    it + (session.id to updated.filterValues { v -> v > 0 }.keys.toSet())
+                }
+            }
+        }
+        val currentPersistent = _optimisticPersistentWorldbookByChat.value[session.id]
+            ?: session.activePersistentWorldbookEntryIds
+        if (entryId in currentPersistent) {
+            val nextPersistent = currentPersistent.filterNot { it == entryId }
+            _optimisticPersistentWorldbookByChat.update { it + (session.id to nextPersistent) }
+            viewModelScope.launch {
+                repository.updateChatActivePersistentWorldbookEntries(session.id, nextPersistent)
+                    .onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't update active worldbook state.")
+                    }
+            }
         }
     }
 
@@ -1662,6 +2387,9 @@ class LoreChatViewModel(
         updatedSticky: Map<String, Int>,
     ) {
         stickyTurnsByChat[session.id] = updatedSticky
+        _activeStickyWorldbookEntryIdsByChat.update {
+            it + (session.id to updatedSticky.filterValues { v -> v > 0 }.keys.toSet())
+        }
         val nextPersistent = updatedSticky
             .filterValues { it == STICKY_UNTIL_MANUAL }
             .keys
@@ -1675,30 +2403,45 @@ class LoreChatViewModel(
             _optimisticPersistentWorldbookByChat.update { it + (session.id to nextPersistent) }
             viewModelScope.launch {
                 repository.updateChatActivePersistentWorldbookEntries(session.id, nextPersistent)
+                    .onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't save active worldbook state.")
+                    }
             }
         }
     }
 
     fun startFreshConversation(session: ChatSession) {
         viewModelScope.launch {
+            cancelActiveReply(session.id)
+            _failedReplyByChat.update { it - session.id }
+            _optimisticDeletedIdsByChat.update { it - session.id }
             _optimisticPinnedMemoriesByChat.value = _optimisticPinnedMemoriesByChat.value - session.id
             _optimisticPersistentWorldbookByChat.value = _optimisticPersistentWorldbookByChat.value + (session.id to emptyList())
             stickyTurnsByChat.remove(session.id)
+            snoozedWorldbookUntilMsgCount.remove(session.id)
+            _snoozedWorldbookEntryIdsByChat.update { it - session.id }
+            _activeStickyWorldbookEntryIdsByChat.update { it - session.id }
             repository.startFreshConversation(session)
                 .onSuccess {
                     emitToast("Fresh conversation started. Past chat saved to Version History.")
-                    checkAndAutoSendWelcome(session)
+                    checkAndAutoSendWelcome(session, knownEmpty = true)
                 }
                 .onFailure {
-                    emitToast(it.localizedMessage ?: "Failed to start fresh conversation.")
+                    reportError(it.localizedMessage ?: "Failed to start fresh conversation.")
                 }
         }
     }
 
     fun revertToPastChat(activeSession: ChatSession, pastChat: ChatSession) {
         viewModelScope.launch {
+            cancelActiveReply(activeSession.id)
+            _failedReplyByChat.update { it - activeSession.id }
+            _optimisticDeletedIdsByChat.update { it - activeSession.id }
             _optimisticPinnedMemoriesByChat.value = _optimisticPinnedMemoriesByChat.value - activeSession.id
             stickyTurnsByChat.remove(activeSession.id)
+            snoozedWorldbookUntilMsgCount.remove(activeSession.id)
+            _snoozedWorldbookEntryIdsByChat.update { it - activeSession.id }
+            _activeStickyWorldbookEntryIdsByChat.update { it - activeSession.id }
             repository.revertToPastChat(activeSession.id, pastChat.id)
                 .onSuccess {
                     _optimisticPinnedMemoriesByChat.value = _optimisticPinnedMemoriesByChat.value + (activeSession.id to pastChat.pinnedMemories)
@@ -1706,35 +2449,41 @@ class LoreChatViewModel(
                     emitToast("Reverted to past conversation!")
                 }
                 .onFailure {
-                    emitToast(it.localizedMessage ?: "Failed to revert conversation.")
+                    reportError(it.localizedMessage ?: "Failed to revert conversation.")
                 }
         }
     }
 
     fun clearChat(chatId: String) {
         viewModelScope.launch {
+            cancelActiveReply(chatId)
+            _failedReplyByChat.update { it - chatId }
+            _optimisticDeletedIdsByChat.update { it - chatId }
             stickyTurnsByChat.remove(chatId)
+            snoozedWorldbookUntilMsgCount.remove(chatId)
+            _snoozedWorldbookEntryIdsByChat.update { it - chatId }
+            _activeStickyWorldbookEntryIdsByChat.update { it - chatId }
             _optimisticPersistentWorldbookByChat.value = _optimisticPersistentWorldbookByChat.value + (chatId to emptyList())
             repository.clearChatMessages(chatId)
                 .onSuccess {
                     emitToast("Conversation cleared & restarted.")
                     val session = (chatsState.value as? UiState.Success)?.data?.firstOrNull { it.id == chatId }
                     if (session != null) {
-                        checkAndAutoSendWelcome(session)
+                        checkAndAutoSendWelcome(session, knownEmpty = true)
                     }
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to clear chat.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to clear chat.") }
         }
     }
 
     fun deleteChat(chatId: String) {
         viewModelScope.launch {
             repository.deleteChat(chatId)
-                .onSuccess {
-                    if (_activeChatId.value == chatId) closeChat()
+                .onSuccess { deletedIds ->
+                    cleanupLocalChatState(deletedIds)
                     emitToast("Chat deleted.")
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to delete chat.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to delete chat.") }
         }
     }
 
@@ -1749,7 +2498,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateChatFlags(session.id, pinned = next)
                 .onSuccess { emitToast(if (next) "Pinned to top." else "Unpinned chat.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update pin.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update pin.") }
         }
     }
 
@@ -1758,7 +2507,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateChatFlags(session.id, archived = next)
                 .onSuccess { emitToast(if (next) "Moved to Archive." else "Restored from Archive.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update archive.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update archive.") }
         }
     }
 
@@ -1769,7 +2518,7 @@ class LoreChatViewModel(
                     emitToast("Created copy of ${session.title}!")
                     openChat(newId)
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to duplicate chat.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to duplicate chat.") }
         }
     }
 
@@ -1785,7 +2534,7 @@ class LoreChatViewModel(
                     loadWorldbookForMembers(members)
                     emitToast("Group cast updated!")
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update cast.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update cast.") }
         }
     }
 
@@ -1799,13 +2548,28 @@ class LoreChatViewModel(
                         else "You rejoined the scene."
                     )
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't update mute status.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't update mute status.") }
         }
     }
 
     fun deleteMessage(chatId: String, messageId: String) {
+        cancelActiveReply(chatId)
+        _replySuggestions.value = emptyList()
+        _failedReplyByChat.update { it - chatId }
+        variantSaveJobs.remove(messageId)?.cancel()
+        _optimisticVariantSelections.update { it - messageId }
+        _optimisticDeletedIdsByChat.update { current ->
+            current + (chatId to (current[chatId].orEmpty() + messageId))
+        }
         viewModelScope.launch {
             repository.deleteMessage(chatId, messageId)
+                .onFailure { err ->
+                    _optimisticDeletedIdsByChat.update { current ->
+                        val updated = current[chatId].orEmpty() - messageId
+                        if (updated.isEmpty()) current - chatId else current + (chatId to updated)
+                    }
+                    reportError(err.localizedMessage ?: "Couldn't delete message.")
+                }
         }
     }
 
@@ -1832,7 +2596,7 @@ class LoreChatViewModel(
             ).onSuccess {
                 emitToast("Message updated.")
             }.onFailure {
-                emitToast(it.localizedMessage ?: "Couldn't edit message.")
+                reportError(it.localizedMessage ?: "Couldn't edit message.")
             }
         }
     }
@@ -1857,23 +2621,73 @@ class LoreChatViewModel(
                 activeVariantIdx = clamped,
                 updateChatPreview = isLatest,
             ).onFailure { err ->
-                emitToast(err.localizedMessage ?: "Couldn't switch response.")
+                _optimisticVariantSelections.update { it + (message.id to currentIdx) }
+                reportError(err.localizedMessage ?: "Couldn't switch response.")
             }
         }
     }
 
     fun rewindFromMessage(session: ChatSession, messageId: String) {
+        stopGroupBanter()
+        cancelActiveReply(session.id)
+        _replySuggestions.value = emptyList()
+        _failedReplyByChat.update { it - session.id }
+        val currentMessages = (activeMessagesState.value as? UiState.Success)?.data.orEmpty()
+        val pivotIdx = currentMessages.indexOfFirst { it.id == messageId }
+        val removedIds = if (pivotIdx >= 0 && pivotIdx < currentMessages.lastIndex) {
+            currentMessages.subList(pivotIdx + 1, currentMessages.size).map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+        val remainingCount = if (pivotIdx >= 0) pivotIdx + 1 else currentMessages.size
+
+        if (removedIds.isNotEmpty()) {
+            removedIds.forEach { id -> variantSaveJobs.remove(id)?.cancel() }
+            _optimisticVariantSelections.update { it - removedIds }
+            _optimisticDeletedIdsByChat.update { current ->
+                current + (session.id to (current[session.id].orEmpty() + removedIds))
+            }
+        }
+        stickyTurnsByChat.remove(session.id)
+        _activeStickyWorldbookEntryIdsByChat.update { it - session.id }
+        snoozedWorldbookUntilMsgCount[session.id]?.let { snoozes ->
+            val clamped = snoozes.filterValues { it <= remainingCount }
+            if (clamped.isEmpty()) {
+                snoozedWorldbookUntilMsgCount.remove(session.id)
+                _snoozedWorldbookEntryIdsByChat.update { it - session.id }
+            } else {
+                snoozedWorldbookUntilMsgCount[session.id] = clamped
+                _snoozedWorldbookEntryIdsByChat.update { it + (session.id to clamped.keys) }
+            }
+        }
+
         viewModelScope.launch {
             repository.rewindFromMessage(session.id, messageId)
                 .onSuccess { count ->
                     emitToast(if (count > 0) "Rewound $count message${if (count == 1) "" else "s"}." else "Nothing to rewind.")
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Rewind failed.") }
+                .onFailure { err ->
+                    if (removedIds.isNotEmpty()) {
+                        _optimisticDeletedIdsByChat.update { current ->
+                            val restored = current[session.id].orEmpty() - removedIds
+                            if (restored.isEmpty()) current - session.id else current + (session.id to restored)
+                        }
+                    }
+                    reportError(err.localizedMessage ?: "Rewind failed.")
+                }
         }
     }
 
     fun regenerateBotMessage(session: ChatSession, message: ChatMessage) {
-        if (_streamingState.value is StreamingState.Generating) return
+        val currentStreaming = _streamingState.value as? StreamingState.Generating
+        if (currentStreaming != null) {
+            if (currentStreaming.chatId == session.id) {
+                emitToast("Still replying — wait a moment.")
+                return
+            } else {
+                cancelActiveReply()
+            }
+        }
         if (message.senderType != "BOT") return
         val allChars = allAccessibleCharacters()
         val members = session.memberIds.mapNotNull { id -> allChars.firstOrNull { it.id == id } }
@@ -1885,22 +2699,68 @@ class LoreChatViewModel(
         val historyBefore = if (msgIdx >= 0) currentMessages.subList(0, msgIdx) else currentMessages.dropLast(1)
         val isLatest = msgIdx == currentMessages.lastIndex
 
-        viewModelScope.launch {
-            val wbEntries = if (_activeChatWorldbook.value.isEmpty()) {
-                members.flatMap { repository.loadWorldbookForChat(it.id, it.ownerId) }
-                    .also { _activeChatWorldbook.value = it }
+        _failedReplyByChat.update { it - session.id }
+        activeReplyJob = viewModelScope.launch {
+            _streamingState.value = StreamingState.Generating(
+                chatId = session.id,
+                speakerName = speaker.name,
+                speakerStyle = speaker.portraitStyle,
+                partialText = "",
+                triggeredLore = emptyList(),
+                regeneratingMessageId = message.id,
+            )
+            val membersKey = worldbookMembersKey(members)
+            val wbEntries = if (loadedWorldbookMemberKey != membersKey) {
+                try {
+                    val pairs = withTimeout(15_000L) {
+                        coroutineScope {
+                            members.map { m ->
+                                async { m.id to repository.loadWorldbookForChat(m.id, m.ownerId) }
+                            }.awaitAll()
+                        }
+                    }
+                    val combined = mutableListOf<WorldbookEntry>()
+                    val parentMap = mutableMapOf<String, String>()
+                    pairs.forEach { (charId, entries) ->
+                        entries.forEach { parentMap[it.id] = charId }
+                        combined += entries
+                    }
+                    worldbookParentByEntryId.clear()
+                    worldbookParentByEntryId.putAll(parentMap)
+                    loadedWorldbookMemberKey = membersKey
+                    _activeChatWorldbookCharIds.value = parentMap.toMap()
+                    _activeChatWorldbook.value = combined
+                    combined
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "Worldbook refresh timed out during regenerate", e)
+                    emitToast("Timed out loading worldbook entries; continuing reply.")
+                    _activeChatWorldbook.value
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Worldbook refresh failed during regenerate", e)
+                    emitToast("Couldn't refresh worldbook entries; continuing reply.")
+                    _activeChatWorldbook.value
+                }
             } else {
                 _activeChatWorldbook.value
             }
             val disabledForChat = (_optimisticDisabledWorldbookByChat.value[session.id] ?: session.disabledWorldbookEntryIds).toSet()
             val activeWbEntries = wbEntries.filterNot { it.id in disabledForChat }
             val lastUserInput = historyBefore.lastOrNull { it.senderType == "USER" }?.resolvedContent().orEmpty()
-            val loreMatch = WorldbookEngine.match(
-                entries = activeWbEntries,
-                recentMessages = historyBefore,
-                latestInput = lastUserInput,
-                activeStickyTurns = buildActiveStickyTurnsForChat(session, disabledForChat),
-            )
+            val snoozedForChat = snoozedWorldbookUntilMsgCount[session.id].orEmpty()
+            val activeSticky = buildActiveStickyTurnsForChat(session, disabledForChat)
+            val loreMatch = withContext(Dispatchers.Default) {
+                WorldbookEngine.match(
+                    entries = activeWbEntries,
+                    recentMessages = historyBefore,
+                    latestInput = lastUserInput,
+                    activeStickyTurns = activeSticky,
+                    snoozedUntilMsgCount = snoozedForChat,
+                    hasFreshLatestInput = false,
+                )
+            }
+            applyClearedSnoozes(session.id, loreMatch.clearedSnoozeEntryIds)
             persistStickyTurnsForChat(session, loreMatch.updatedStickyTurns)
             val modelOption = ChatModelOption.fromKey(session.selectedModel)
             val styleOption = ChatStyleOption.fromKey(session.chatStyle)
@@ -1964,24 +2824,40 @@ class LoreChatViewModel(
                         triggeredLore = loreMatch.triggeredTitles,
                         triggeredLoreDetails = loreMatch.triggeredDetails.map { it.encode() },
                         updateChatPreview = isLatest,
-                    )
+                    ).onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't save regenerated reply.")
+                    }
+                } else {
+                    _failedReplyByChat.update { it + (session.id to "The model returned an empty reply.") }
+                    reportError("The model returned an empty reply.")
                 }
                 _streamingState.value = StreamingState.Idle
             } catch (e: TimeoutCancellationException) {
                 _streamingState.value = StreamingState.Idle
-                emitToast("Reply timed out. Please try again.")
+                _failedReplyByChat.update { it + (session.id to "Reply timed out.") }
+                reportError("Reply timed out. Please try again.")
             } catch (e: CancellationException) {
                 _streamingState.value = StreamingState.Idle
                 throw e
             } catch (e: Exception) {
                 _streamingState.value = StreamingState.Idle
-                emitToast(e.localizedMessage ?: "Couldn't regenerate reply.")
+                val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Couldn't regenerate reply."
+                _failedReplyByChat.update { it + (session.id to reason) }
+                reportError(reason)
             }
         }
     }
 
     fun continueBotMessage(session: ChatSession, speakerId: String? = null) {
-        if (_streamingState.value is StreamingState.Generating) return
+        val currentStreaming = _streamingState.value as? StreamingState.Generating
+        if (currentStreaming != null) {
+            if (currentStreaming.chatId == session.id) {
+                emitToast("Still replying — wait a moment.")
+                return
+            } else {
+                cancelActiveReply()
+            }
+        }
         val currentMessages = (activeMessagesState.value as? UiState.Success)?.data.orEmpty()
         val targetSpeakerId = speakerId ?: currentMessages.lastOrNull { it.senderType == "BOT" }?.senderId
         sendMessageAndReply(
@@ -1992,6 +2868,16 @@ class LoreChatViewModel(
         )
     }
 
+    fun retryFailedReply(session: ChatSession) {
+        cancelActiveReply(session.id)
+        _failedReplyByChat.update { it - session.id }
+        sendMessageAndReply(
+            session = session,
+            userText = "",
+            isRetry = true,
+        )
+    }
+
     fun sendMessageAndReply(
         session: ChatSession,
         userText: String,
@@ -1999,121 +2885,203 @@ class LoreChatViewModel(
         promptDirective: String? = null,
         isOoc: Boolean = false,
         whisperTarget: CharacterCard? = null,
+        isRetry: Boolean = false,
     ) {
-        if (_streamingState.value is StreamingState.Generating) return
+        val currentStreaming = _streamingState.value as? StreamingState.Generating
+        if (currentStreaming != null) {
+            if (currentStreaming.chatId == session.id) {
+                emitToast("Still replying — wait a moment.")
+                return
+            } else {
+                cancelActiveReply()
+            }
+        }
         val clean = userText.trim()
         val allChars = allAccessibleCharacters()
         val members = session.memberIds.mapNotNull { id -> allChars.firstOrNull { it.id == id } }
         if (members.isEmpty()) {
-            emitToast("Character details are still loading.")
+            val stillLoading = communityState.value is UiState.Loading || myCharactersState.value is UiState.Loading
+            if (stillLoading) {
+                emitToast("Character details are still loading.")
+            } else {
+                reportError("This character is no longer available.")
+            }
             return
         }
         val activeMembers = members.filterNot { it.id in session.mutedMemberIds }.ifEmpty { members }
         val personas = (personasState.value as? UiState.Success)?.data.orEmpty()
         val activePersona = personas.firstOrNull { it.id == session.activePersonaId }
+        val deletedIds = _optimisticDeletedIdsByChat.value[session.id].orEmpty()
         val currentMessages = (activeMessagesState.value as? UiState.Success)?.data.orEmpty()
+            .filterNot { it.id in deletedIds }
 
-        viewModelScope.launch {
-            var workingMessages = currentMessages
-            if (clean.isNotEmpty()) {
-                appearancePrefs.saveDraft(session.id, "")
-                val userSenderName = resolveUserName(activePersona)
-                val userSenderStyle = activePersona?.portraitStyle ?: "INDIGO"
-                val saveRes = repository.appendMessage(
-                    chatId = session.id,
-                    senderType = "USER",
-                    senderId = activePersona?.id ?: userId,
-                    senderName = userSenderName,
-                    senderStyle = userSenderStyle,
-                    content = clean,
-                    modelUsed = "",
-                    triggeredLore = emptyList(),
-                    isOoc = isOoc,
-                    whisperTargetId = whisperTarget?.id,
-                    whisperTargetName = whisperTarget?.name,
-                )
-                if (saveRes.isFailure) {
-                    emitToast(saveRes.exceptionOrNull()?.localizedMessage ?: "Failed to send message.")
+        _failedReplyByChat.update { it - session.id }
+        activeReplyJob = viewModelScope.launch {
+            var pendingMsgId: String? = null
+            try {
+                pendingChatCreateJobs[session.id]?.join()
+
+                var workingMessages = currentMessages
+                val pendingUserMsg: ChatMessage? = if (clean.isNotEmpty()) {
+                    val userSenderName = resolveUserName(activePersona)
+                    val userSenderStyle = activePersona?.portraitStyle ?: "INDIGO"
+                    val allocatedId = repository.newMessageId(session.id)
+                    pendingMsgId = allocatedId
+                    ChatMessage(
+                        id = allocatedId,
+                        senderType = "USER",
+                        senderId = activePersona?.id ?: userId,
+                        senderName = userSenderName,
+                        senderStyle = userSenderStyle,
+                        content = clean,
+                        isOoc = isOoc,
+                        whisperTargetId = whisperTarget?.id,
+                        whisperTargetName = whisperTarget?.name,
+                    ).also { msg ->
+                        addOptimisticPendingMessage(session.id, msg)
+                        workingMessages = workingMessages + msg
+                    }
+                } else {
+                    null
+                }
+
+                val parsedRelationships = session.relationships.mapNotNull { BotRelationship.decode(it) }
+                val lastBotId = workingMessages.lastOrNull { it.senderType == "BOT" }?.senderId
+                val speaker = when {
+                    whisperTarget != null -> whisperTarget
+                    !preferredSpeakerId.isNullOrBlank() -> members.firstOrNull { it.id == preferredSpeakerId } ?: activeMembers.first()
+                    activeMembers.size == 1 -> activeMembers.first()
+                    session.directorMode == "SMART" -> aiService.pickNextGroupSpeaker(
+                        members = activeMembers,
+                        recentMessages = workingMessages,
+                        relationships = parsedRelationships,
+                        excludedLastSpeakerId = lastBotId,
+                        persona = activePersona,
+                        userFallbackName = resolveUserName(null),
+                        userMuted = session.userMuted,
+                    )
+                    lastBotId != null -> {
+                        val idx = activeMembers.indexOfFirst { it.id == lastBotId }
+                        if (idx >= 0) activeMembers[(idx + 1) % activeMembers.size] else activeMembers.first()
+                    }
+                    else -> activeMembers.first()
+                }
+
+                // Show generating feedback right away before network calls so the UI never looks frozen
+                if (!(clean.isEmpty() && currentMessages.isEmpty() && speaker.welcomeMessage.isNotBlank() && session.chatType == "SOLO")) {
+                    _streamingState.value = StreamingState.Generating(
+                        chatId = session.id,
+                        speakerName = speaker.name,
+                        speakerStyle = speaker.portraitStyle,
+                        partialText = "",
+                        triggeredLore = emptyList(),
+                    )
+                }
+
+                if (pendingUserMsg != null) {
+                    appearancePrefs.saveDraft(session.id, "")
+                    val saveRes = repository.appendMessage(
+                        chatId = session.id,
+                        senderType = "USER",
+                        senderId = pendingUserMsg.senderId,
+                        senderName = pendingUserMsg.senderName,
+                        senderStyle = pendingUserMsg.senderStyle,
+                        content = clean,
+                        modelUsed = "",
+                        triggeredLore = emptyList(),
+                        isOoc = isOoc,
+                        whisperTargetId = whisperTarget?.id,
+                        whisperTargetName = whisperTarget?.name,
+                        explicitMessageId = pendingUserMsg.id,
+                    )
+                    if (saveRes.isFailure) {
+                        val reason = saveRes.exceptionOrNull()?.localizedMessage?.takeIf { it.isNotBlank() } ?: "Failed to send message."
+                        _streamingState.value = StreamingState.Idle
+                        removeOptimisticPendingMessage(session.id, pendingUserMsg.id)
+                        reportError(reason)
+                        return@launch
+                    }
+                    removeOptimisticPendingMessage(session.id, pendingUserMsg.id)
+                    pendingMsgId = null
+                }
+
+                // If scene is empty and user tapped fast-forward, use character's crafted welcomeMessage with {{user}}/{{char}} replaced!
+                if (clean.isEmpty() && currentMessages.isEmpty() && speaker.welcomeMessage.isNotBlank() && session.chatType == "SOLO") {
+                    val resolvedUserName = resolveUserName(activePersona)
+                    val welcomeContent = aiService.substituteRoleplayPlaceholders(
+                        text = speaker.welcomeMessage,
+                        charName = speaker.name,
+                        userName = resolvedUserName,
+                    )
+                    repository.appendMessage(
+                        chatId = session.id,
+                        senderType = "BOT",
+                        senderId = speaker.id,
+                        senderName = speaker.name,
+                        senderStyle = speaker.portraitStyle,
+                        content = welcomeContent,
+                        modelUsed = "Intro",
+                        triggeredLore = emptyList(),
+                        markActive = true,
+                    ).onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't send intro.")
+                    }
                     return@launch
                 }
-                workingMessages = workingMessages + ChatMessage(
-                    id = saveRes.getOrNull().orEmpty(),
-                    senderType = "USER",
-                    senderId = activePersona?.id ?: userId,
-                    senderName = userSenderName,
-                    senderStyle = userSenderStyle,
-                    content = clean,
-                    isOoc = isOoc,
-                    whisperTargetId = whisperTarget?.id,
-                    whisperTargetName = whisperTarget?.name,
-                )
-            }
 
-            val parsedRelationships = session.relationships.mapNotNull { BotRelationship.decode(it) }
-            val lastBotId = workingMessages.lastOrNull { it.senderType == "BOT" }?.senderId
-            val speaker = when {
-                whisperTarget != null -> whisperTarget
-                !preferredSpeakerId.isNullOrBlank() -> members.firstOrNull { it.id == preferredSpeakerId } ?: activeMembers.first()
-                activeMembers.size == 1 -> activeMembers.first()
-                session.directorMode == "SMART" -> aiService.pickNextGroupSpeaker(
-                    members = activeMembers,
-                    recentMessages = workingMessages,
-                    relationships = parsedRelationships,
-                    excludedLastSpeakerId = lastBotId,
-                    persona = activePersona,
-                    userFallbackName = resolveUserName(null),
-                    userMuted = session.userMuted,
-                )
-                lastBotId != null -> {
-                    val idx = activeMembers.indexOfFirst { it.id == lastBotId }
-                    if (idx >= 0) activeMembers[(idx + 1) % activeMembers.size] else activeMembers.first()
+                val effectiveDirective = when {
+                    !promptDirective.isNullOrBlank() -> promptDirective
+                    isOoc -> "The user just provided an Out-Of-Character (OOC) story direction: \"$clean\". Follow it seamlessly in-character without mentioning OOC."
+                    whisperTarget != null -> "The user whispered privately to ${whisperTarget.name}: \"$clean\". Reply quietly or subtly so other group members don't automatically know what was whispered."
+                    else -> null
                 }
-                else -> activeMembers.first()
-            }
 
-            // If scene is empty and user tapped fast-forward, use character's crafted welcomeMessage with {{user}}/{{char}} replaced!
-            if (clean.isEmpty() && currentMessages.isEmpty() && speaker.welcomeMessage.isNotBlank() && session.chatType == "SOLO") {
-                val resolvedUserName = resolveUserName(activePersona)
-                val welcomeContent = aiService.substituteRoleplayPlaceholders(
-                    text = speaker.welcomeMessage,
-                    charName = speaker.name,
-                    userName = resolvedUserName,
+                val latestInputForAi = if (isRetry && clean.isEmpty()) {
+                    workingMessages.lastOrNull { it.senderType == "USER" }?.resolvedContent().orEmpty()
+                } else {
+                    clean
+                }
+
+                val generatedReply = runSingleBotTurn(
+                    session = session,
+                    speaker = speaker,
+                    members = members,
+                    activeMembers = activeMembers,
+                    activePersona = activePersona,
+                    historyForAi = workingMessages,
+                    latestInput = latestInputForAi,
+                    whisperContext = if (whisperTarget != null) clean else "",
+                    whisperTarget = whisperTarget,
+                    promptDirective = effectiveDirective,
                 )
-                repository.appendMessage(
-                    chatId = session.id,
-                    senderType = "BOT",
-                    senderId = speaker.id,
-                    senderName = speaker.name,
-                    senderStyle = speaker.portraitStyle,
-                    content = welcomeContent,
-                    modelUsed = "Intro",
-                    triggeredLore = emptyList(),
-                    markActive = true,
-                )
-                return@launch
-            }
-
-            val effectiveDirective = when {
-                !promptDirective.isNullOrBlank() -> promptDirective
-                isOoc -> "The user just provided an Out-Of-Character (OOC) story direction: \"$clean\". Follow it seamlessly in-character without mentioning OOC."
-                whisperTarget != null -> "The user whispered privately to ${whisperTarget.name}: \"$clean\". Reply quietly or subtly so other group members don't automatically know what was whispered."
-                else -> null
-            }
-
-            val generated = runSingleBotTurn(
-                session = session,
-                speaker = speaker,
-                members = members,
-                activeMembers = activeMembers,
-                activePersona = activePersona,
-                historyForAi = workingMessages,
-                latestInput = clean,
-                whisperContext = if (whisperTarget != null) clean else "",
-                whisperTarget = whisperTarget,
-                promptDirective = effectiveDirective,
-            )
-            if (generated) {
-                maybeAutoSummarize(session, workingMessages + ChatMessage(senderType = "BOT", senderName = speaker.name, content = ""))
+                if (!generatedReply.isNullOrBlank()) {
+                    maybeAutoSummarize(
+                        session,
+                        workingMessages + ChatMessage(
+                            senderType = "BOT",
+                            senderId = speaker.id,
+                            senderName = speaker.name,
+                            content = generatedReply,
+                        ),
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                _streamingState.value = StreamingState.Idle
+                _failedReplyByChat.update { it + (session.id to "Reply timed out.") }
+                reportError("Reply timed out. Tap Retry reply to try again.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "sendMessageAndReply failed", e)
+                _streamingState.value = StreamingState.Idle
+                val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Failed to generate reply."
+                _failedReplyByChat.update { it + (session.id to reason) }
+                reportError(reason)
+            } finally {
+                pendingMsgId?.let { id -> removeOptimisticPendingMessage(session.id, id) }
+                if (_streamingState.value.let { it is StreamingState.Generating && it.chatId == session.id }) {
+                    _streamingState.value = StreamingState.Idle
+                }
             }
         }
     }
@@ -2129,22 +3097,59 @@ class LoreChatViewModel(
         whisperContext: String = "",
         whisperTarget: CharacterCard? = null,
         promptDirective: String? = null,
-    ): Boolean {
-        val wbEntries = if (_activeChatWorldbook.value.isEmpty()) {
-            members.flatMap { repository.loadWorldbookForChat(it.id, it.ownerId) }
-                .also { _activeChatWorldbook.value = it }
+    ): String? {
+        val membersKey = worldbookMembersKey(members)
+        val wbEntries = if (loadedWorldbookMemberKey != membersKey) {
+            try {
+                val pairs = withTimeout(15_000L) {
+                    coroutineScope {
+                        members.map { m ->
+                            async { m.id to repository.loadWorldbookForChat(m.id, m.ownerId) }
+                        }.awaitAll()
+                    }
+                }
+                val combined = mutableListOf<WorldbookEntry>()
+                val parentMap = mutableMapOf<String, String>()
+                pairs.forEach { (charId, entries) ->
+                    entries.forEach { parentMap[it.id] = charId }
+                    combined += entries
+                }
+                worldbookParentByEntryId.clear()
+                worldbookParentByEntryId.putAll(parentMap)
+                loadedWorldbookMemberKey = membersKey
+                _activeChatWorldbookCharIds.value = parentMap.toMap()
+                _activeChatWorldbook.value = combined
+                combined
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Worldbook refresh timed out during reply", e)
+                emitToast("Timed out loading worldbook entries; continuing reply.")
+                _activeChatWorldbook.value
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Worldbook refresh failed during reply", e)
+                emitToast("Couldn't refresh worldbook entries; continuing reply.")
+                _activeChatWorldbook.value
+            }
         } else {
             _activeChatWorldbook.value
         }
 
         val disabledForChat = (_optimisticDisabledWorldbookByChat.value[session.id] ?: session.disabledWorldbookEntryIds).toSet()
         val activeWbEntries = wbEntries.filterNot { it.id in disabledForChat }
-        val loreMatch = WorldbookEngine.match(
-            entries = activeWbEntries,
-            recentMessages = historyForAi,
-            latestInput = latestInput,
-            activeStickyTurns = buildActiveStickyTurnsForChat(session, disabledForChat),
-        )
+        val snoozedForChat = snoozedWorldbookUntilMsgCount[session.id].orEmpty()
+        val activeSticky = buildActiveStickyTurnsForChat(session, disabledForChat)
+        val loreMatch = withContext(Dispatchers.Default) {
+            WorldbookEngine.match(
+                entries = activeWbEntries,
+                recentMessages = historyForAi,
+                latestInput = latestInput,
+                activeStickyTurns = activeSticky,
+                snoozedUntilMsgCount = snoozedForChat,
+                hasFreshLatestInput = latestInput.isNotBlank(),
+            )
+        }
+        applyClearedSnoozes(session.id, loreMatch.clearedSnoozeEntryIds)
         persistStickyTurnsForChat(session, loreMatch.updatedStickyTurns)
 
         val modelOption = ChatModelOption.fromKey(session.selectedModel)
@@ -2194,8 +3199,10 @@ class LoreChatViewModel(
             )
             _streamingState.value = StreamingState.Idle
             if (reply.isNotBlank()) {
-                repository.appendMessage(
-                    chatId = session.id,
+                _failedReplyByChat.update { it - session.id }
+                val botMsgId = repository.newMessageId(session.id)
+                val optimisticBotMsg = ChatMessage(
+                    id = botMsgId,
                     senderType = "BOT",
                     senderId = speaker.id,
                     senderName = speaker.name,
@@ -2207,24 +3214,49 @@ class LoreChatViewModel(
                     whisperTargetId = whisperTarget?.id,
                     whisperTargetName = whisperTarget?.name,
                 )
-                true
+                addOptimisticPendingMessage(session.id, optimisticBotMsg)
+                val saveBotRes = repository.appendMessage(
+                    chatId = session.id,
+                    senderType = "BOT",
+                    senderId = speaker.id,
+                    senderName = speaker.name,
+                    senderStyle = speaker.portraitStyle,
+                    content = reply,
+                    modelUsed = modelOption.label,
+                    triggeredLore = loreMatch.triggeredTitles,
+                    triggeredLoreDetails = loreMatch.triggeredDetails.map { it.encode() },
+                    whisperTargetId = whisperTarget?.id,
+                    whisperTargetName = whisperTarget?.name,
+                    explicitMessageId = botMsgId,
+                )
+                if (saveBotRes.isFailure) {
+                    reportError(saveBotRes.exceptionOrNull()?.localizedMessage ?: "Generated reply, but couldn't sync to cloud.")
+                }
+                removeOptimisticPendingMessage(session.id, botMsgId)
+                reply
             } else {
-                emitToast("The model returned an empty reply.")
-                false
+                _failedReplyByChat.update { it + (session.id to "Reply came back empty.") }
+                reportError("The model returned an empty reply.")
+                null
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Roleplay generation timed out", e)
             _streamingState.value = StreamingState.Idle
-            emitToast("Reply timed out. Please try again.")
-            false
+            _failedReplyByChat.update { it + (session.id to "Reply timed out.") }
+            reportError("Reply timed out. Tap Retry reply to try again.")
+            null
         } catch (e: CancellationException) {
-            _streamingState.value = StreamingState.Idle
+            if (_streamingState.value.let { it is StreamingState.Generating && it.chatId == session.id }) {
+                _streamingState.value = StreamingState.Idle
+            }
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Roleplay generation failed", e)
             _streamingState.value = StreamingState.Idle
-            emitToast(e.localizedMessage ?: "Failed to generate reply.")
-            false
+            val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Failed to generate reply."
+            _failedReplyByChat.update { it + (session.id to reason) }
+            reportError(reason)
+            null
         }
     }
 
@@ -2243,7 +3275,8 @@ class LoreChatViewModel(
 
     private fun maybeAutoSummarize(session: ChatSession, messages: List<ChatMessage>) {
         val count = messages.size.toLong()
-        if (count - session.lastSummarizedCount < 8L) return
+        val needsInitialSummary = session.autoSummary.isBlank() && count >= 8L
+        if (!needsInitialSummary && count - session.lastSummarizedCount < 6L) return
         if (_isSummarizing.value) return
         val personas = (personasState.value as? UiState.Success)?.data.orEmpty()
         val activePersona = personas.firstOrNull { it.id == session.activePersonaId }
@@ -2262,12 +3295,18 @@ class LoreChatViewModel(
                         chatId = session.id,
                         autoSummary = updated,
                         lastSummarizedCount = count,
-                    )
+                    ).onFailure { err ->
+                        reportError(err.localizedMessage ?: "Couldn't save auto-summary.")
+                    }
                 }
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Auto-summarize timed out", e)
+                reportError("Auto-summary timed out.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Auto-summarize skipped", e)
+                Log.w(TAG, "Auto-summarize failed", e)
+                reportError(e.localizedMessage ?: "Auto-summary failed.")
             } finally {
                 _isSummarizing.value = false
             }
@@ -2298,14 +3337,18 @@ class LoreChatViewModel(
                         chatId = session.id,
                         autoSummary = updated,
                         lastSummarizedCount = messages.size.toLong(),
-                    ).onSuccess { emitToast("Story summary updated!") }
+                    )
+                        .onSuccess { emitToast("Story summary updated!") }
+                        .onFailure { err -> reportError(err.localizedMessage ?: "Couldn't save story summary.") }
+                } else {
+                    reportError("Couldn't generate story summary.")
                 }
             } catch (e: TimeoutCancellationException) {
-                emitToast("Summary timed out. Please try again.")
+                reportError("Summary timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                emitToast(e.localizedMessage ?: "Couldn't summarize story.")
+                reportError(e.localizedMessage ?: "Couldn't summarize story.")
             } finally {
                 _isSummarizing.value = false
             }
@@ -2316,7 +3359,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateSceneCard(chatId, location, time, mood)
                 .onSuccess { emitToast("Scene card updated.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to update scene.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to update scene.") }
         }
     }
 
@@ -2332,7 +3375,7 @@ class LoreChatViewModel(
                 .onSuccess { emitToast("Pinned memories saved.") }
                 .onFailure {
                     _optimisticPinnedMemoriesByChat.update { map -> map - chatId }
-                    emitToast(it.localizedMessage ?: "Failed to save memories.")
+                    reportError(it.localizedMessage ?: "Failed to save memories.")
                 }
         }
     }
@@ -2376,7 +3419,7 @@ class LoreChatViewModel(
                 }
                 .onFailure {
                     _optimisticPinnedMemoriesByChat.update { map -> map - session.id }
-                    emitToast(it.localizedMessage ?: "Failed to update Story Memory.")
+                    reportError(it.localizedMessage ?: "Failed to update Story Memory.")
                 }
         }
     }
@@ -2385,6 +3428,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateStoryMemory(chatId = chatId, autoSummary = summary)
                 .onSuccess { emitToast("Summary updated.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to update summary.") }
         }
     }
 
@@ -2395,7 +3439,7 @@ class LoreChatViewModel(
                 directorMode = directorMode,
                 relationships = relationships.map { it.encode() },
             ).onSuccess { emitToast("Group dynamics saved.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Failed to save dynamics.") }
+                .onFailure { reportError(it.localizedMessage ?: "Failed to save dynamics.") }
         }
     }
 
@@ -2416,7 +3460,7 @@ class LoreChatViewModel(
                 isTwist = true,
             )
             if (res.isFailure) {
-                emitToast(res.exceptionOrNull()?.localizedMessage ?: "Failed to add plot twist.")
+                reportError(res.exceptionOrNull()?.localizedMessage ?: "Failed to add plot twist.")
                 return@launch
             }
             if (triggerReaction) {
@@ -2502,7 +3546,7 @@ class LoreChatViewModel(
                         val idx = activeMembers.indexOfFirst { it.id == lastBotId }
                         if (idx >= 0) activeMembers[(idx + 1) % activeMembers.size] else activeMembers.first()
                     }
-                    val ok = runSingleBotTurn(
+                    val reply = runSingleBotTurn(
                         session = session,
                         speaker = speaker,
                         members = members,
@@ -2512,9 +3556,17 @@ class LoreChatViewModel(
                         latestInput = workingMessages.lastOrNull()?.resolvedContent().orEmpty(),
                         promptDirective = "Continue the lively conversation naturally among the group, reacting directly to what the others just said or did.",
                     )
-                    if (!ok) return@repeat
-                    workingMessages = (activeMessagesState.value as? UiState.Success)?.data ?: workingMessages
+                    if (reply.isNullOrBlank()) return@repeat
+                    workingMessages = (activeMessagesState.value as? UiState.Success)?.data ?: (
+                        workingMessages + ChatMessage(
+                            senderType = "BOT",
+                            senderId = speaker.id,
+                            senderName = speaker.name,
+                            content = reply,
+                        )
+                    )
                 }
+                maybeAutoSummarize(session, workingMessages)
             } finally {
                 _isBantering.value = false
             }
@@ -2533,7 +3585,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.saveFolder(id, name, colorHex)
                 .onSuccess { emitToast("Saved folder \"$name\"") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't save folder.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't save folder.") }
         }
     }
 
@@ -2541,7 +3593,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.deleteFolder(folderId)
                 .onSuccess { emitToast("Folder removed.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't delete folder.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't delete folder.") }
         }
     }
 
@@ -2549,7 +3601,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.assignChatFolder(chatId, folderId)
                 .onSuccess { emitToast(if (folderId == null) "Removed from folder." else "Moved to folder.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't move chat.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't move chat.") }
         }
     }
 
@@ -2562,7 +3614,7 @@ class LoreChatViewModel(
                     lastActiveBranchByRootChatId[rootId] = newId
                     switchBranch(newId)
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't fork branch.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't fork branch.") }
         }
     }
 
@@ -2595,11 +3647,11 @@ class LoreChatViewModel(
                     )
                 }
             } catch (e: TimeoutCancellationException) {
-                emitToast("Lore extraction timed out. Please try again.")
+                reportError("Lore extraction timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                emitToast(e.localizedMessage ?: "Lore extraction failed.")
+                reportError(e.localizedMessage ?: "Lore extraction failed.")
             } finally {
                 _isExtractingLore.value = false
             }
@@ -2617,7 +3669,7 @@ class LoreChatViewModel(
                 refreshActiveChatWorldbook(session)
                 emitToast("Added $added lore entr${if (added == 1) "y" else "ies"} to ${pending.targetBotName}!")
             }.onFailure { err ->
-                emitToast(err.localizedMessage ?: "Couldn't save extracted lore.")
+                reportError(err.localizedMessage ?: "Couldn't save extracted lore.")
             }
         }
     }
@@ -2700,7 +3752,7 @@ class LoreChatViewModel(
         viewModelScope.launch {
             repository.updateBranchMetadata(chatId, newLabel)
                 .onSuccess { emitToast("Branch renamed.") }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't rename branch.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't rename branch.") }
         }
     }
 
@@ -2718,7 +3770,7 @@ class LoreChatViewModel(
                         rootId?.let { switchBranch(it) }
                     }
                 }
-                .onFailure { emitToast(it.localizedMessage ?: "Couldn't delete branch.") }
+                .onFailure { reportError(it.localizedMessage ?: "Couldn't delete branch.") }
         }
     }
 }

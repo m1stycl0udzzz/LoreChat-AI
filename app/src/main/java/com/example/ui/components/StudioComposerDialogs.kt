@@ -547,6 +547,18 @@ fun AskStudioPromptDialog(
                 "Mysterious cliffhanger",
                 "Include {{user}}",
             )
+            "Must-Do Rules" -> listOf(
+                "Use exact roster names",
+                "Match offense vs defense",
+                "Track scores & stats",
+                "Reference active lore",
+            )
+            "Limitations" -> listOf(
+                "Never control {{user}}",
+                "No out-of-character talk",
+                "Avoid modern slang",
+                "Stay calm, never beg",
+            )
             "Worldbook" -> listOf(
                 "Secret faction",
                 "Key location & rules",
@@ -564,6 +576,8 @@ fun AskStudioPromptDialog(
             "Description" -> "e.g., Keep the scar and jacket color, make the personality more guarded…"
             "Example dialogue" -> "e.g., Show dry sarcasm under pressure and softer voice with friends…"
             "Welcome message" -> "e.g., Catching {{user}} sneaking into the archive after curfew…"
+            "Must-Do Rules" -> "e.g., Always pull names from the correct offense/defense roster, track game clock and score…"
+            "Limitations" -> "e.g., Never speak or act for {{user}}, avoid breaking lore, never reveal secrets immediately…"
             "Worldbook" -> "e.g., The underground market, key rules, slang, and who runs it…"
             else -> "Optional guidance for LoreChat Studio…"
         }
